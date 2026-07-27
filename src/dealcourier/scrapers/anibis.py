@@ -23,7 +23,7 @@ logger = logging.getLogger("dealcourier.scrapers.anibis")
 class AnibisScraper(BaseScraper):
     platform = "anibis"
 
-    def __init__(self, timeout: int = 30, delay: float = 1.0):
+    def __init__(self, timeout: int = 30):
         from dealcourier.config import get_config
         cfg = get_config()
         self.timeout = timeout
@@ -130,8 +130,9 @@ class AnibisScraper(BaseScraper):
             if not title:
                 return None
 
-            # Price — Swiss format like "250.-" or "1'500.-"
-            price = self._extract_price(node.get("formattedPrice", ""))
+            # 0 means free ("Gratis"); None means unparseable. Free listings are
+            # kept -- SearchItem.include_free decides whether they survive.
+            price = self.parse_price(node.get("formattedPrice", ""))
             if price is None:
                 return None
 
@@ -180,18 +181,3 @@ class AnibisScraper(BaseScraper):
         except Exception as e:
             logger.debug(f"Failed to parse Anibis edge: {e}")
             return None
-
-    @staticmethod
-    def _extract_price(value: str) -> int | None:
-        """Parse Swiss price format: '250.-', '1'500.-', plain numbers."""
-        if not value:
-            return None
-        value = value.replace("'", "").replace("\u2019", "")
-        import re
-        match = re.match(r"^(\d+)\.-$", value)
-        if match:
-            return int(match.group(1))
-        match = re.match(r"^(\d+)$", value)
-        if match:
-            return int(match.group(1))
-        return None

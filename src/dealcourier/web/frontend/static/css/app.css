@@ -1,0 +1,703 @@
+/* Layout and components. Colours come from themes.css -- never
+   hardcode one here, use a var() so every theme picks it up. */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+}
+header {
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    height: 56px;
+    gap: 32px;
+}
+header h1 {
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--accent);
+}
+.tabs {
+    display: flex;
+    gap: 4px;
+    height: 100%;
+}
+.tab {
+    padding: 0 16px;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    /* The Matrix theme swaps in a wider monospace face; without this
+       the tab labels and stat counters wrap inside the fixed-height
+       header. */
+    white-space: nowrap;
+    cursor: pointer;
+    color: var(--text-dim);
+    font-size: 14px;
+    border-bottom: 2px solid transparent;
+    transition: all 0.15s;
+    background: none;
+    border-top: none;
+    border-left: none;
+    border-right: none;
+    font-family: inherit;
+}
+.tab:hover { color: var(--text); }
+.tab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+}
+.stats-bar {
+    margin-left: auto;
+    display: flex;
+    gap: 16px;
+    font-size: 13px;
+    color: var(--text-dim);
+    white-space: nowrap;
+}
+.stats-bar span { font-weight: 600; color: var(--text); }
+.theme-picker {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+    cursor: pointer;
+}
+.theme-picker:hover { border-color: var(--accent); }
+.theme-picker:focus { outline: none; border-color: var(--accent); }
+main { padding: 24px; max-width: 1400px; margin: 0 auto; }
+.panel { display: none; }
+.panel.active { display: block; }
+
+/* Cards & Tables */
+.card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 12px;
+}
+.card:hover { border-color: var(--accent); }
+.card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+.card-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+}
+.card-title a { color: var(--text); text-decoration: none; }
+.card-title a:hover { color: var(--accent); }
+.badge {
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.badge-green { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); }
+.badge-yellow { background: color-mix(in srgb, var(--yellow) 16%, transparent); color: var(--yellow); }
+.badge-red { background: color-mix(in srgb, var(--red) 16%, transparent); color: var(--red); }
+.badge-blue { background: color-mix(in srgb, var(--blue) 16%, transparent); color: var(--blue); }
+.badge-dim { background: color-mix(in srgb, var(--text-dim) 16%, transparent); color: var(--text-dim); }
+
+/* Listing cards: thumbnail fills height, body on the right */
+.listing-card {
+    padding: 0;
+    overflow: hidden;
+    display: flex;
+    align-items: stretch;
+}
+.listing-thumb {
+    width: 160px;
+    height: 160px;
+    flex-shrink: 0;
+    align-self: flex-start;
+    background: var(--bg-hover);
+    display: block;
+    overflow: hidden;
+}
+.listing-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+.listing-body {
+    flex: 1;
+    min-width: 0;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.listing-body .card-header { margin-bottom: 0; }
+
+.meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-size: 13px;
+    color: var(--text-dim);
+}
+.meta strong { color: var(--text); }
+.meta-row { display: flex; gap: 6px; align-items: center; }
+
+/* Structured number grid for listings */
+.meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+    gap: 10px 18px;
+    font-size: 13px;
+}
+.meta-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.meta-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--text-dim);
+}
+.meta-value {
+    color: var(--text);
+    font-weight: 600;
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.meta-value.dim { color: var(--text-dim); font-weight: 500; }
+
+.card-detail {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--text-dim);
+    display: none;
+}
+.card.expanded .card-detail { display: block; }
+
+/* Filters */
+.filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 20px;
+    align-items: center;
+}
+.filter-bar select, .filter-bar input {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 8px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+}
+.filter-bar select:focus, .filter-bar input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+/* Buttons */
+.btn {
+    padding: 8px 16px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+    font-family: inherit;
+    transition: all 0.15s;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+.btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+}
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-danger { border-color: var(--red); color: var(--red); }
+.btn-danger:hover { background: rgba(239,68,68,0.1); }
+.btn-sm { padding: 4px 10px; font-size: 12px; }
+
+/* Forms */
+.form-group { margin-bottom: 14px; }
+.form-group label {
+    display: block;
+    font-size: 13px;
+    color: var(--text-dim);
+    margin-bottom: 4px;
+}
+.form-group input, .form-group textarea, .form-group select {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 8px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-family: inherit;
+}
+.form-group textarea { min-height: 80px; resize: vertical; }
+.form-group input:focus, .form-group textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+.form-row { display: flex; gap: 12px; }
+.form-row > .form-group { flex: 1; }
+
+/* Modal */
+.modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.6);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+}
+.modal-overlay.active { display: flex; }
+.modal {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 24px;
+    width: 90%;
+    max-width: 600px;
+    max-height: 80vh;
+    overflow-y: auto;
+}
+.modal h2 { font-size: 18px; margin-bottom: 16px; }
+
+/* Log viewer */
+.log-container {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: 'Consolas', 'Monaco', monospace;
+    font-size: 12px;
+    padding: 12px;
+    height: 600px;
+    overflow-y: auto;
+}
+.log-line { padding: 2px 0; white-space: pre-wrap; word-break: break-word; }
+.log-line.INFO { color: var(--text); }
+.log-line.WARNING { color: var(--yellow); }
+.log-line.ERROR { color: var(--red); }
+.log-line.DEBUG { color: var(--text-dim); }
+
+/* Mirrors the coloured console formatter: dim the metadata so the message
+   is what the eye lands on. */
+.log-time { color: var(--text-dim); opacity: .75; }
+.log-level { font-weight: 700; }
+.log-line.INFO .log-level { color: var(--blue); }
+.log-line.WARNING .log-level { color: var(--yellow); }
+.log-line.ERROR .log-level { color: var(--red); }
+.log-line.DEBUG .log-level { color: var(--text-dim); }
+.log-thread {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-radius: 3px;
+    padding: 0 4px;
+}
+.log-name { color: var(--text-dim); }
+.log-msg { color: inherit; }
+
+/* Table */
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+th {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-dim);
+    font-weight: 500;
+}
+td {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+}
+tr:hover td { background: var(--bg-hover); }
+
+/* Pagination */
+.pagination {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 12px;
+    margin-top: 20px;
+    font-size: 13px;
+}
+.toggle {
+    width: 40px; height: 22px;
+    background: var(--border);
+    border-radius: 11px;
+    position: relative;
+    cursor: pointer;
+    border: none;
+    transition: background 0.2s;
+}
+.toggle.on { background: var(--accent); }
+.toggle::after {
+    content: '';
+    width: 18px; height: 18px;
+    background: #fff;
+    /* Keeps the knob visible on the light themes, where the off-state
+       track is itself pale. */
+    box-shadow: 0 1px 3px rgba(0,0,0,.4);
+    border-radius: 50%;
+    position: absolute;
+    top: 2px; left: 2px;
+    transition: transform 0.2s;
+}
+.toggle.on::after { transform: translateX(18px); }
+
+.empty-state {
+    text-align: center;
+    padding: 60px 20px;
+    color: var(--text-dim);
+}
+.empty-state h3 { font-size: 18px; margin-bottom: 8px; color: var(--text); }
+
+/* ─── Expansion affordance ──────────────────────────────
+   The whole card toggles .expanded on click; without a marker the detail
+   view (AI reasoning, components, filter results) is invisible. */
+.expand-hint {
+    align-self: center;
+    flex-shrink: 0;
+    padding: 0 14px 0 4px;
+    color: var(--text-dim);
+    font-size: 11px;
+    transition: transform .18s ease, color .15s;
+    user-select: none;
+}
+.card:hover .expand-hint { color: var(--accent); }
+.card.expanded .expand-hint { transform: rotate(180deg); }
+.listing-card { cursor: pointer; }
+
+/* ─── Sortable table headers ────────────────────────────── */
+th.sortable {
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+th.sortable:hover { color: var(--text); }
+th.sortable::after {
+    content: '';
+    display: inline-block;
+    width: 0; height: 0;
+    margin-left: 6px;
+    vertical-align: middle;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    opacity: 0;
+}
+th.sortable:hover::after { opacity: .35; border-top: 5px solid currentColor; }
+th.sortable[aria-sort="ascending"]::after {
+    opacity: 1; border-bottom: 5px solid var(--accent); border-top: none;
+}
+th.sortable[aria-sort="descending"]::after {
+    opacity: 1; border-top: 5px solid var(--accent); border-bottom: none;
+}
+
+/* ─── Busy spinner ──────────────────────────────
+   The AI search-item generator runs for up to a minute; a status line alone
+   reads as a hung UI. */
+.spinner {
+    display: inline-block;
+    width: 13px; height: 13px;
+    margin-right: 8px;
+    vertical-align: -2px;
+    border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+    .spinner { animation-duration: 2.5s; }
+}
+
+/* Tables that can outgrow the viewport scroll inside their own container
+   rather than forcing the page to scroll sideways. */
+.table-scroll { overflow-x: auto; }
+
+/* ─── Schedule ─────────────────────────────────
+   One card that answers "is it running, when next, how often" without making
+   you read three separate widgets. */
+.section-heading {
+    font-size: 15px;
+    margin: 26px 0 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+}
+.sched-card { margin-bottom: 8px; }
+.sched-card h3 { font-size: 15px; margin-bottom: 12px; }
+.card-head {
+    display: flex; justify-content: space-between;
+    align-items: center; gap: 12px; margin-bottom: 8px;
+}
+.card-head h3 { font-size: 15px; }
+
+.sched-state { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.sched-next { font-size: 14px; color: var(--text); }
+.sched-row {
+    display: flex; align-items: center; gap: 8px;
+    flex-wrap: wrap; margin-top: 10px;
+}
+.sched-label { font-size: 13px; color: var(--text-dim); margin-right: 2px; }
+
+/* Interval presets. A segmented control beats a bare number box: the current
+   value is visible without reading it back out of an input. */
+.chip {
+    padding: 5px 11px;
+    font-size: 13px;
+    background: var(--bg);
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); color: var(--text); }
+.chip-on {
+    background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
+}
+.chip-input {
+    width: 72px; padding: 5px 9px; font-size: 13px;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 999px;
+}
+
+/* ─── Live progress ────────────────────────────
+   Small on purpose: a "yes, it's working" indicator, not the centrepiece. */
+.progress-card {
+    margin-top: 14px; padding: 10px 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+}
+.progress-card.idle {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--text-dim);
+}
+.pc-head {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; flex-wrap: wrap;
+}
+.pc-pct { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-dim); }
+.pc-track, .pp-track {
+    background: var(--bg-hover); border-radius: 999px; overflow: hidden;
+}
+.pc-track { height: 6px; margin: 8px 0; }
+.pc-fill, .pp-fill {
+    height: 100%; background: var(--accent); border-radius: 999px;
+    transition: width .4s ease;
+}
+.pp-fill.done { background: var(--green); }
+.pp-row {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11px; color: var(--text-dim); margin-top: 4px;
+}
+.pp-name { width: 60px; }
+.pp-track { flex: 1; height: 4px; }
+.pp-count { width: 58px; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ─── Runs table ───────────────────────────────*/
+.runs-table .run-row { cursor: pointer; }
+.runs-table .run-row:hover { background: var(--bg-hover); }
+.runs-table .chev { width: 18px; color: var(--text-dim); }
+.runs-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.run-detail > td { background: var(--bg); padding: 10px 14px; }
+.msg-error { color: var(--red); font-size: 12px; }
+
+/* ─── Settings ─────────────────────────────────*/
+.settings-card { margin-bottom: 18px; }
+.settings-card h3 { font-size: 15px; margin-bottom: 6px; }
+.field-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px;
+}
+.field-hint { font-size: 11px; color: var(--text-dim); margin-top: 4px; }
+.pill-note {
+    margin-left: 8px; padding: 1px 7px;
+    font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--yellow); border: 1px solid var(--yellow); border-radius: 999px;
+}
+.form-group.inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.form-group.inline label { margin-bottom: 0; }
+.toggle-row {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; cursor: pointer;
+}
+.toggle-group { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+.webhook-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.webhook-row:last-of-type { border-bottom: none; }
+.wh-name { font-size: 13px; min-width: 140px; }
+.webhook-row input { flex: 1; min-width: 200px; }
+.save-bar {
+    position: sticky; bottom: 0;
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 0;
+    background: linear-gradient(to top, var(--bg) 70%, transparent);
+}
+
+/* ─── Analytics ────────────────────────────────
+   Charts are hand-rolled inline SVG (see js/charts.js) because the app has to
+   work offline, so every colour comes from the theme variables here rather
+   than from a charting library's palette. */
+.stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+    margin-bottom: 26px;
+}
+.stat-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+}
+.stat-grid.compact { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+.stat-grid.compact .stat-value { font-size: 18px; }
+.stat-value { font-size: 22px; font-weight: 700; color: var(--accent); }
+.stat-label { font-size: 12px; color: var(--text); margin-top: 2px; }
+.stat-hint { font-size: 11px; color: var(--text-dim); margin-top: 4px; }
+
+.analytics-section { margin-bottom: 34px; }
+.analytics-section h3 {
+    font-size: 15px;
+    margin-bottom: 4px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+}
+.section-blurb { font-size: 12px; color: var(--text-dim); margin: 6px 0 14px; max-width: 70ch; }
+.chart-note { font-size: 12px; color: var(--text-dim); margin-top: 10px; max-width: 70ch; }
+.chart-note.warn {
+    color: var(--text);
+    border-left: 3px solid var(--yellow);
+    padding-left: 10px;
+}
+
+.chart-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px;
+}
+.chart-box {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    min-width: 0;              /* let the grid shrink it instead of overflowing */
+    /* An SVG with a viewBox and width:100% keeps its aspect ratio, so on a wide
+       monitor a full-width chart grew to 1322x519 and swallowed the page. Cap
+       the container, not the SVG: capping the SVG's height would letterbox it
+       with huge empty margins instead. */
+    max-width: 820px;
+}
+.chart-box h4 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: var(--text-dim);
+    margin-bottom: 8px;
+}
+.chart { width: 100%; height: auto; overflow: visible; }
+.chart-empty { font-size: 12px; color: var(--text-dim); padding: 20px 0; text-align: center; }
+.chart .c-label { font-size: 11px; fill: var(--text); }
+.chart .c-value { font-size: 11px; fill: var(--text-dim); }
+.chart .c-axis  { font-size: 10px; fill: var(--text-dim); }
+.chart .c-grid  { stroke: var(--border); stroke-width: 1; }
+.chart-legend {
+    display: flex; flex-wrap: wrap; gap: 12px;
+    font-size: 11px; color: var(--text-dim); margin-top: 6px;
+}
+.chart-legend i {
+    display: inline-block; width: 9px; height: 9px;
+    border-radius: 2px; margin-right: 5px; vertical-align: -1px;
+}
+
+/* ─── Term effectiveness panel ─────────────────
+   Shown per search item; explains which search terms the sampler still
+   considers worth querying. */
+.term-stats { margin: 8px 0 4px; }
+.term-stats h4 {
+    margin: 10px 0 4px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: var(--text-dim);
+}
+.term-stats .muted { color: var(--text-dim); font-size: 12px; padding: 4px 0; }
+.term-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.term-table th, .term-table td {
+    padding: 4px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+}
+.term-table th { color: var(--text-dim); font-weight: 600; }
+.term-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ─── Responsive ──────────────────────────────
+   The app binds to 0.0.0.0 for LAN access, so phone use is an intended
+   setup. Below these widths the desktop layout stops fitting. */
+@media (max-width: 900px) {
+    main { padding: 16px; }
+    header { gap: 12px; padding: 0 12px; }
+    /* Let the tab strip scroll instead of wrapping out of the fixed header */
+    .tabs { overflow-x: auto; scrollbar-width: none; }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab { padding: 0 11px; font-size: 13px; }
+    .stats-bar { display: none; }          /* duplicated by the panels */
+    .filter-bar > * { flex: 1 1 140px; min-width: 0; }
+    .listing-thumb { width: 110px; height: 110px; }
+    .meta-grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
+    .modal { max-width: none; width: 94%; padding: 18px; }
+}
+
+@media (max-width: 600px) {
+    header { height: auto; flex-wrap: wrap; padding: 8px 12px; row-gap: 8px; }
+    header h1 { font-size: 16px; }
+    .tabs { order: 3; width: 100%; height: 40px; }
+    .tab { height: 40px; }
+    .theme-picker { margin-left: auto; }
+    /* Thumbnail above the body instead of a cramped side-by-side */
+    .listing-card { flex-direction: column; }
+    .listing-thumb { width: 100%; height: 180px; align-self: stretch; }
+    .meta-grid { grid-template-columns: repeat(2, 1fr); }
+    .filter-bar { gap: 8px; }
+    .filter-bar > * { flex: 1 1 100%; }
+    .form-row { flex-direction: column; gap: 0; }
+    .modal { width: 100%; max-height: 100vh; border-radius: 0; padding: 16px; }
+    .modal-overlay { align-items: flex-start; }
+    .log-container { height: 60vh; font-size: 11px; }
+    .expand-hint { padding: 6px 0 0; align-self: flex-start; }
+}

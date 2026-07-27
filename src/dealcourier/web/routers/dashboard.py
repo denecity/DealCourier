@@ -1,10 +1,11 @@
 """Listing browsing and filtering API."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Query
-from sqlalchemy import select, func, desc, asc
+from sqlalchemy import select, func, desc, asc, and_, or_
 
+from dealcourier.timeutil import utc_now
 from dealcourier.db.engine import get_session
 from dealcourier.db.models import Listing, Product
 
@@ -18,6 +19,8 @@ def list_listings(
     passed: str | None = None,
     min_price: int | None = None,
     max_price: int | None = None,
+    max_distance_km: float | None = None,
+    max_auction_hours: float | None = None,
     sort: str = "scraped_at",
     order: str = "desc",
     page: int = Query(1, ge=1),
@@ -31,14 +34,49 @@ def list_listings(
             query = query.where(Listing.platform == platform)
         if search_item_id is not None:
             query = query.where(Listing.search_item_id == search_item_id)
+        # "passed" is really a verdict selector now. Relevance is judged
+        # independently of the price/profit thresholds, so "right product" is a
+        # strictly wider set than "passed", and the difference between them is
+        # the actionable one: right category, thresholds too tight.
         if passed == "true":
             query = query.where(Listing.passed_filters == True)
         elif passed == "false":
             query = query.where(Listing.passed_filters == False)
+        elif passed == "relevant":
+            query = query.where(Listing.is_relevant == True)
+        elif passed == "relevant_not_passed":
+            query = query.where(
+                Listing.is_relevant == True, Listing.passed_filters == False
+            )
+        elif passed == "irrelevant":
+            query = query.where(Listing.is_relevant == False)
         if min_price is not None:
             query = query.where(Listing.price >= min_price)
         if max_price is not None:
             query = query.where(Listing.price <= max_price)
+
+        # Strict: a listing with no known distance is not known to be in range.
+        if max_distance_km is not None:
+            query = query.where(
+                Listing.distance_km.is_not(None),
+                Listing.distance_km <= max_distance_km,
+            )
+
+        # "Ends within N hours" is a deadline filter, so it only excludes things
+        # that have a deadline. Sofortkäufe and classifieds (no auction_end_at)
+        # are available indefinitely and always qualify; only live auctions are
+        # bounded, and already-ended ones drop out entirely.
+        if max_auction_hours is not None:
+            now = utc_now()
+            query = query.where(
+                or_(
+                    Listing.auction_end_at.is_(None),
+                    and_(
+                        Listing.auction_end_at >= now,
+                        Listing.auction_end_at <= now + timedelta(hours=max_auction_hours),
+                    ),
+                )
+            )
 
         # Sorting
         sort_col = getattr(Listing, sort, Listing.scraped_at)
@@ -79,6 +117,9 @@ def listing_stats():
         notified = session.execute(
             select(func.count(Listing.id)).where(Listing.notified == True)
         ).scalar() or 0
+        relevant = session.execute(
+            select(func.count(Listing.id)).where(Listing.is_relevant == True)
+        ).scalar() or 0
 
         # Per platform
         platforms = {}
@@ -91,6 +132,7 @@ def listing_stats():
         return {
             "total": total,
             "evaluated": evaluated,
+            "relevant": relevant,
             "passed": passed,
             "notified": notified,
             "by_platform": platforms,
@@ -228,6 +270,8 @@ def _listing_to_dict(listing: Listing) -> dict:
         "scraped_at": listing.scraped_at.isoformat() if listing.scraped_at else None,
         "evaluated": listing.evaluated,
         "eval_reasoning": listing.eval_reasoning,
+        "is_relevant": listing.is_relevant,
+        "relevance_reason": listing.relevance_reason,
         "estimated_value": listing.estimated_value,
         "value_factor": listing.value_factor,
         "confidence": listing.confidence,

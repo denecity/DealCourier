@@ -16,7 +16,7 @@ logger = logging.getLogger("dealcourier.scrapers.tutti")
 class TuttiScraper(BaseScraper):
     platform = "tutti"
 
-    def __init__(self, timeout: int = 30, delay: float = 1.0):
+    def __init__(self, timeout: int = 30):
         from dealcourier.config import get_config
         cfg = get_config()
         self.timeout = timeout
@@ -82,10 +82,11 @@ class TuttiScraper(BaseScraper):
         if not node:
             return None
 
-        # Extract price
-        price = self._extract_price(node.get("formattedPrice", ""))
+        # 0 means free ("Gratis"); None means unparseable. Free listings are
+        # kept -- SearchItem.include_free decides whether they survive.
+        price = self.parse_price(node.get("formattedPrice", ""))
         if price is None:
-            return None  # Skip free/unparseable listings
+            return None
 
         # Extract thumbnail
         try:
@@ -123,17 +124,3 @@ class TuttiScraper(BaseScraper):
             location=postcode_info.get("locationName"),
             listed_at=listed_at,
         )
-
-    @staticmethod
-    def _extract_price(value: str) -> int | None:
-        if not value:
-            return None
-        value = value.replace("'", "").replace("\u2019", "")
-        match = re.match(r"^(\d+)\.-$", value)
-        if match:
-            return int(match.group(1))
-        # Try plain number
-        match = re.match(r"^(\d+)$", value)
-        if match:
-            return int(match.group(1))
-        return None

@@ -15,6 +15,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from dealcourier.timeutil import utc_now
+
 
 class Base(DeclarativeBase):
     pass
@@ -46,13 +48,28 @@ class Listing(Base):
     shipping_cost: Mapped[float] = mapped_column(Float, default=0.0)
     distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     listed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # auction_end_at is set whenever the listing has an auction component;
+    # has_buy_now is set whenever it can be bought outright. A listing can be
+    # both (Ricardo "Auktion + Sofortkauf"), so the two are independent:
+    #   end_at + not buy_now -> pure auction
+    #   end_at + buy_now     -> hybrid, purchasable now, auction also running
+    #   no end_at + buy_now  -> plain fixed-price listing / classified
     auction_end_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    has_buy_now: Mapped[bool] = mapped_column(Boolean, default=True)
     scraped_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow
+        DateTime, nullable=False, default=utc_now
     )
 
     # AI evaluation
     evaluated: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Is this the category of product the search item is hunting? Deliberately
+    # separate from passed_filters, which ANDs relevance together with price,
+    # profit and value-factor thresholds. Relevance is a property of the search
+    # *term*; deal quality is a property of the market on a given day, so the
+    # term scorer needs this one and not the other.
+    # None = never evaluated (prefiltered listings never reach the model).
+    is_relevant: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    relevance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     eval_reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     estimated_value: Mapped[int | None] = mapped_column(Integer, nullable=True)
     value_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -92,17 +109,77 @@ class SearchItem(Base):
     max_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
     min_profit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     min_value_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Hybrid listings (auction + Sofortkauf) count as buyable, so they survive
+    # include_auctions=False -- only pure auctions are dropped.
+    include_auctions: Mapped[bool] = mapped_column(Boolean, default=True)
+    include_free: Mapped[bool] = mapped_column(Boolean, default=False)
     eval_hint: Mapped[str | None] = mapped_column(Text, nullable=True)
     knowledge_base: Mapped[str | None] = mapped_column(Text, nullable=True)
     custom_filters: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Route this hunt's alerts to its own Discord channel. NULL (the default)
+    # falls back to the global webhook, so an existing setup keeps working and
+    # only hunts you deliberately split get their own channel.
+    discord_webhook_url: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow
+        DateTime, nullable=False, default=utc_now
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
     )
 
     listings: Mapped[list["Listing"]] = relationship(back_populates="search_item")
+
+
+class SearchTermStat(Base):
+    """How productive one search term is on one platform.
+
+    Scored per (search_item, platform, term) because a term that works on tutti
+    may be worthless on ricardo. The reward is **relevance**, not raw commits:
+    scoring commits would promote broad terms that flood the queue with
+    irrelevant listings, which is the cost this exists to avoid. Deal quality is
+    deliberately excluded — that's a property of the market on a given day,
+    whereas relevance is a property of the term.
+    """
+
+    __tablename__ = "search_term_stats"
+    __table_args__ = (
+        UniqueConstraint(
+            "search_item_id", "platform", "term", name="uq_term_stat"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    search_item_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("search_items.id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String, nullable=False)
+    term: Mapped[str] = mapped_column(String, nullable=False)
+
+    # Exponentially decayed counters. Both decay by the same factor on every
+    # observation, so their ratio stays meaningful while old evidence fades.
+    decayed_relevant: Mapped[float] = mapped_column(Float, default=0.0)
+    decayed_commits: Mapped[float] = mapped_column(Float, default=0.0)
+    decayed_runs: Mapped[float] = mapped_column(Float, default=0.0)
+
+    # Raw lifetime totals, kept for display and debugging -- never decayed, so
+    # you can always see what a term actually did.
+    total_commits: Mapped[int] = mapped_column(Integer, default=0)
+    total_relevant: Mapped[int] = mapped_column(Integer, default=0)
+    total_evaluated: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Number of times this term has actually been queried. Drives the cold-start
+    # guarantee: a term below the minimum is always sampled, so one unlucky run
+    # can't bury it.
+    observations: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Rolling mean seconds per query for this platform, measured rather than
+    # assumed, so the per-platform time budget self-corrects.
+    avg_query_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now
+    )
 
 
 class Product(Base):
@@ -116,7 +193,7 @@ class Product(Base):
     value_trend: Mapped[float | None] = mapped_column(Float, nullable=True)
     sample_count: Mapped[int] = mapped_column(Integer, default=1)
     last_updated: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow
+        DateTime, nullable=False, default=utc_now
     )
 
 
@@ -125,7 +202,7 @@ class ScrapeRun(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     started_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow
+        DateTime, nullable=False, default=utc_now
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String, default="running")
@@ -140,6 +217,36 @@ class ScrapeRun(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class ScrapeRunPlatform(Base):
+    """What one marketplace contributed to one scrape run.
+
+    Split out of `ScrapeRun` because its counters are sums across every
+    platform, which hides the thing worth seeing: a run that found 400 listings
+    is a different story if 390 came from anibis at a 0.1% hit rate than if they
+    were spread evenly. Also records the wall-clock each platform took, which is
+    what the per-platform time budget is tuned against.
+    """
+
+    __tablename__ = "scrape_run_platforms"
+    __table_args__ = (
+        UniqueConstraint("scrape_run_id", "platform", name="uq_run_platform"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scrape_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("scrape_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String, nullable=False)
+    terms_queried: Mapped[int] = mapped_column(Integer, default=0)
+    terms_available: Mapped[int] = mapped_column(Integer, default=0)
+    listings_found: Mapped[int] = mapped_column(Integer, default=0)
+    listings_new: Mapped[int] = mapped_column(Integer, default=0)
+    listings_relevant: Mapped[int] = mapped_column(Integer, default=0)
+    listings_passed: Mapped[int] = mapped_column(Integer, default=0)
+    seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class Prompt(Base):
     __tablename__ = "prompts"
 
@@ -148,10 +255,12 @@ class Prompt(Base):
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False)
     user_prompt_template: Mapped[str] = mapped_column(Text, nullable=False)
     response_schema: Mapped[dict] = mapped_column(JSON, nullable=False)
-    model: Mapped[str] = mapped_column(String, default="")
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Set once the prompt is edited in the UI. Customized prompts are never
+    # overwritten by the startup seeding, so user tuning survives restarts.
+    customized: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
     )
 
 
@@ -162,17 +271,3 @@ class Setting(Base):
 
     key: Mapped[str] = mapped_column(String, primary_key=True)
     value: Mapped[str] = mapped_column(Text, nullable=False)
-
-
-class LogEntry(Base):
-    """Stores log entries for the web UI log viewer."""
-
-    __tablename__ = "log_entries"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    timestamp: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=datetime.utcnow
-    )
-    level: Mapped[str] = mapped_column(String, nullable=False)
-    logger_name: Mapped[str] = mapped_column(String, nullable=False)
-    message: Mapped[str] = mapped_column(Text, nullable=False)

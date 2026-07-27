@@ -9,6 +9,7 @@ from dealcourier.config import load_config
 from dealcourier.db.engine import init_db
 from dealcourier.logging_setup import setup_logging
 from dealcourier.ai.prompts import seed_default_prompts
+from dealcourier.scheduler import eval_queue
 from dealcourier.scheduler.runner import start_scheduler, stop_scheduler
 
 
@@ -18,14 +19,18 @@ def main():
     # Initialize database (creates tables if needed)
     init_db(cfg.database_path)
 
-    # Set up logging (file + console + DB handler)
-    setup_logging(cfg.log_file)
+    # Set up logging (rotating file + coloured console)
+    setup_logging(cfg.log_file, cfg.log_level)
 
     logger = logging.getLogger("dealcourier")
     logger.info("DealCourier v2.0.0 starting up")
 
     # Seed default prompts
     seed_default_prompts()
+
+    # Evaluation workers must be running before the scheduler, which hands
+    # listings to them as soon as a scrape starts producing.
+    eval_queue.start(cfg.eval_workers)
 
     # Start the scheduler (logs the actual interval and its source)
     start_scheduler()
@@ -46,6 +51,7 @@ def main():
         logger.info("Shutting down...")
     finally:
         stop_scheduler()
+        eval_queue.stop()
         logger.info("DealCourier stopped")
 
 

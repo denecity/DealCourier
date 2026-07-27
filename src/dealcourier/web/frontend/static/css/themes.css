@@ -1,0 +1,119 @@
+/* Colour themes. Every colour in the page resolves to one of the
+   variables defined here, so a theme is just an override block.
+   Theme ids must stay in sync with VALID_THEMES in config.py and
+   the THEMES array in static/js/theme.js. */
+
+/* ─── THEMES ──────────────────────────────────────────────
+   Every colour in the page resolves to one of these twelve
+   variables, so a theme is just an override block. --accent-fg is
+   the text colour that sits ON the accent (white breaks on the
+   bright-yellow and pastel themes). Badge tints are derived from
+   the base colours with color-mix, so they follow automatically. */
+:root {
+    --bg: #0f1117;
+    --bg-card: #1a1d27;
+    --bg-hover: #232733;
+    --border: #2a2e3a;
+    --text: #e4e4e7;
+    --text-dim: #8b8d97;
+    --accent: #6366f1;
+    --accent-hover: #818cf8;
+    --accent-fg: #ffffff;
+    --green: #22c55e;
+    --yellow: #eab308;
+    --red: #ef4444;
+    --blue: #3b82f6;
+}
+
+/* Daylight — plain light mode */
+[data-theme="daylight"] {
+    --bg: #f6f7fb; --bg-card: #ffffff; --bg-hover: #eef0f6;
+    --border: #d9dde7; --text: #191c26; --text-dim: #646a7c;
+    --accent: #4f46e5; --accent-hover: #6366f1; --accent-fg: #ffffff;
+    --green: #15803d; --yellow: #a16207; --red: #dc2626; --blue: #2563eb;
+}
+
+/* Vaporwave — trippy neon purple */
+[data-theme="vaporwave"] {
+    --bg: #1a0033; --bg-card: #2b0a4d; --bg-hover: #3d1566;
+    --border: #7b2fbe; --text: #f5e9ff; --text-dim: #bd93dd;
+    --accent: #ff2e97; --accent-hover: #ff6bb5; --accent-fg: #ffffff;
+    --green: #00ffc8; --yellow: #ffe600; --red: #ff3d6e; --blue: #00e5ff;
+}
+[data-theme="vaporwave"] body {
+    background: linear-gradient(135deg, #1a0033, #2b0a4d, #4a0e6b, #23074d, #1a0033);
+    background-size: 400% 400%;
+    animation: vw-drift 22s ease-in-out infinite;
+}
+@keyframes vw-drift {
+    0%, 100% { background-position: 0% 50%; }
+    50%      { background-position: 100% 50%; }
+}
+[data-theme="vaporwave"] header h1 {
+    text-shadow: 0 0 12px var(--accent), 0 0 28px rgba(0,229,255,.5);
+}
+
+/* Cotton Candy — soft, round and unapologetically cute */
+/* Backgrounds stay pastel; foregrounds are deepened so text and badges
+   are actually readable on white (the pretty pastel versions measured
+   2.4-2.8:1, well under the 3:1 floor). */
+[data-theme="cottoncandy"] {
+    --bg: #fff0f6; --bg-card: #ffffff; --bg-hover: #ffe3ef;
+    --border: #ffc2dd; --text: #5c2a47; --text-dim: #96517a;
+    --accent: #d6246e; --accent-hover: #ff4d9d; --accent-fg: #ffffff;
+    --green: #12796a; --yellow: #8a6100; --red: #c62a4f; --blue: #2f6fd0;
+}
+[data-theme="cottoncandy"] .card,
+[data-theme="cottoncandy"] .btn,
+[data-theme="cottoncandy"] .modal { border-radius: 18px; }
+[data-theme="cottoncandy"] .card { box-shadow: 0 2px 10px rgba(255,105,180,.12); }
+
+/* Matrix — phosphor terminal, scanlines and all */
+[data-theme="matrix"] {
+    --bg: #000600; --bg-card: #04140a; --bg-hover: #0a2413;
+    --border: #10521f; --text: #39ff14; --text-dim: #1e9b2c;
+    --accent: #39ff14; --accent-hover: #7dff5c; --accent-fg: #001a00;
+    --green: #39ff14; --yellow: #c8ff00; --red: #ff4d4d; --blue: #00ffcc;
+}
+[data-theme="matrix"] body {
+    font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+}
+[data-theme="matrix"] body::after {
+    content: '';
+    position: fixed; inset: 0; pointer-events: none; z-index: 1;
+    background: repeating-linear-gradient(
+        0deg, rgba(57,255,20,.055) 0 1px, transparent 1px 3px);
+}
+
+/* Sepia — warm paper, easy on the eyes */
+[data-theme="sepia"] {
+    --bg: #f4ecd8; --bg-card: #fbf6e9; --bg-hover: #ece0c6;
+    --border: #d6c49c; --text: #3b2f1e; --text-dim: #79674c;
+    --accent: #a0522d; --accent-hover: #c26b3d; --accent-fg: #fff7e8;
+    --green: #52741f; --yellow: #9a6b06; --red: #a33227; --blue: #43648f;
+}
+
+/* Cyberpunk — neon noir, electric yellow on near-black */
+[data-theme="cyberpunk"] {
+    --bg: #08070d; --bg-card: #12101c; --bg-hover: #1d1930;
+    --border: #372f5c; --text: #eae7ff; --text-dim: #8f86c4;
+    --accent: #fcee0a; --accent-hover: #fff85c; --accent-fg: #0b0a00;
+    --green: #00ff9f; --yellow: #fcee0a; --red: #ff003c; --blue: #00b8ff;
+}
+[data-theme="cyberpunk"] header {
+    border-bottom-color: var(--accent);
+    box-shadow: 0 0 18px rgba(252,238,10,.15);
+}
+
+/* Abyss — deep ocean teal */
+[data-theme="abyss"] {
+    --bg: #04141c; --bg-card: #082430; --bg-hover: #0d3444;
+    --border: #12506a; --text: #d9f4ff; --text-dim: #6fa8bd;
+    --accent: #00c2d1; --accent-hover: #3ee0ec; --accent-fg: #00252b;
+    --green: #2ee6a8; --yellow: #ffd166; --red: #ff6b6b; --blue: #4cc9f0;
+}
+
+/* Smooth the swap without animating every property on the page */
+body, header, .card, .modal, .btn, .log-container {
+    transition: background-color .25s ease, color .25s ease, border-color .25s ease;
+}

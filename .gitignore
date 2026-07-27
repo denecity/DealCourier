@@ -3,6 +3,9 @@
 config.yaml
 .claude
 
+# Personal working notes
+todo.md
+
 # Data
 data/
 logs/

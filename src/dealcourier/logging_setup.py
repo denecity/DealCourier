@@ -1,52 +1,141 @@
-"""Logging configuration with file rotation and console handler."""
+"""Logging configuration: rotating file + coloured console.
+
+Two formatters, deliberately different:
+
+* **File** — plain text, fixed columns, parsed back by
+  ``dealcourier.web.routers.logs.LOG_LINE_RE`` to power the dashboard's Logs
+  tab. Changing this format means changing that regex in the same commit.
+* **Console** — the same fields with ANSI colour and shortened logger names.
+  Colour never reaches the file, so the parser is unaffected.
+
+The web dashboard reads live lines straight from the file rather than a DB
+table: writing one row per record to SQLite caused lock contention with the
+SSE reader during long, low-frequency scrape phases (ricardo's 30s
+inter-request delay), silently dropping entries from the UI.
+"""
 
 import logging
 import logging.handlers
+import sys
 from pathlib import Path
 
+# Shared by the file formatter and web/routers/logs.py. The thread name is in
+# here because evaluation runs on worker threads in parallel with scraping --
+# without it you can't tell which of several concurrent evaluations logged what.
+FILE_FORMAT = "%(asctime)s | %(levelname)-7s | %(threadName)-14s | %(name)s | %(message)s"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
-def setup_logging(log_file: str = "logs/dealcourier.log", level: int = logging.INFO) -> None:
-    """Set up logging with file rotation and console handlers.
+_RESET = "\033[0m"
+_DIM = "\033[2m"
+_BOLD = "\033[1m"
 
-    The web dashboard reads live log lines directly from `log_file`
-    (see ``dealcourier.web.routers.logs``), so no database handler is
-    attached here. Writing one log row per record to SQLite caused
-    lock contention with the SSE reader during long, low-frequency
-    scrape phases (e.g. ricardo's 30s inter-request delay), which
-    silently dropped log entries from the web UI while the console
-    kept working.
+_LEVEL_COLOURS = {
+    "DEBUG": "\033[38;5;245m",     # grey
+    "INFO": "\033[38;5;39m",       # blue
+    "WARNING": "\033[38;5;214m",   # amber
+    "ERROR": "\033[38;5;203m",     # red
+    "CRITICAL": "\033[48;5;196m\033[97m",  # white on red
+}
+
+# Give each subsystem its own colour so a scrolling console is scannable.
+_LOGGER_COLOURS = {
+    "scrapers": "\033[38;5;79m",     # teal
+    "ai": "\033[38;5;141m",          # violet
+    "scheduler": "\033[38;5;220m",   # yellow
+    "notifications": "\033[38;5;213m",  # pink
+    "db": "\033[38;5;108m",          # green
+    "web": "\033[38;5;110m",         # steel blue
+}
+
+
+def supports_colour(stream) -> bool:
+    """Whether ANSI escapes will render on `stream`.
+
+    Public because anything drawing to the terminal needs the same answer --
+    the backfill script's progress bar included, and it must not emit escape
+    codes when its output is being piped to a file.
     """
+    if not hasattr(stream, "isatty") or not stream.isatty():
+        return False
+    if sys.platform != "win32":
+        return True
+    # Windows 10+ consoles support ANSI, but virtual terminal processing has
+    # to be switched on for the handle first.
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        # -11 = STD_OUTPUT_HANDLE, 0x0007 = existing modes | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        return bool(kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7))
+    except Exception:
+        return False
+
+
+class ColourFormatter(logging.Formatter):
+    """Console formatter: colourised level, dimmed metadata, plain message."""
+
+    def __init__(self, use_colour: bool):
+        super().__init__(datefmt=DATE_FORMAT)
+        self.use_colour = use_colour
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = self.formatTime(record, DATE_FORMAT)
+        level = record.levelname
+        # "dealcourier.scrapers.ricardo" -> "scrapers.ricardo"
+        name = record.name
+        if name.startswith("dealcourier."):
+            name = name[len("dealcourier."):]
+        subsystem = name.split(".", 1)[0]
+
+        thread = "" if record.threadName in ("MainThread", None) else record.threadName
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + self.formatException(record.exc_info)
+
+        if not self.use_colour:
+            thread_part = f" [{thread}]" if thread else ""
+            return f"{ts} | {level:<7} |{thread_part} {name} | {message}"
+
+        lvl_colour = _LEVEL_COLOURS.get(level, "")
+        name_colour = _LOGGER_COLOURS.get(subsystem, "")
+        thread_part = f" {_DIM}[{thread}]{_RESET}" if thread else ""
+        body = f"{_BOLD}{message}{_RESET}" if record.levelno >= logging.WARNING else message
+
+        return (
+            f"{_DIM}{ts}{_RESET} "
+            f"{lvl_colour}{level:<7}{_RESET}"
+            f"{thread_part} "
+            f"{name_colour}{name}{_RESET} "
+            f"{_DIM}|{_RESET} {body}"
+        )
+
+
+def setup_logging(log_file: str = "logs/dealcourier.log", level: str | int = logging.INFO) -> None:
+    """Configure the root logger. `level` accepts "DEBUG" or logging.DEBUG."""
+    if isinstance(level, str):
+        level = getattr(logging, level.strip().upper(), logging.INFO)
+
     log_path = Path(log_file)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
     root = logging.getLogger()
     root.setLevel(level)
-
-    # Clear existing handlers
     root.handlers.clear()
 
-    # File handler with daily rotation
     file_handler = logging.handlers.TimedRotatingFileHandler(
-        log_path,
-        when="midnight",
-        backupCount=30,
-        encoding="utf-8",
+        log_path, when="midnight", backupCount=30, encoding="utf-8",
     )
-    file_handler.setFormatter(formatter)
+    file_handler.setFormatter(logging.Formatter(FILE_FORMAT, datefmt=DATE_FORMAT))
     root.addHandler(file_handler)
 
-    # Console handler
     console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
+    console_handler.setFormatter(ColourFormatter(supports_colour(console_handler.stream)))
     root.addHandler(console_handler)
 
-    # Quiet noisy libraries
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("apscheduler").setLevel(logging.WARNING)
-    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    # Quiet noisy libraries regardless of our own level
+    for noisy in ("httpx", "httpcore", "apscheduler", "uvicorn.access"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    logging.getLogger("dealcourier").debug(
+        f"Logging initialised at {logging.getLevelName(level)}"
+    )

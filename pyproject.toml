@@ -1,6 +1,6 @@
 [project]
 name = "dealcourier"
-version = "1.1.0"
+version = "1.1.1"
 description = "Swiss marketplace deal hunter with AI-powered valuation"
 requires-python = ">=3.11"
 dependencies = [
@@ -30,4 +30,9 @@ packages = ["src/dealcourier"]
 dev = [
     "ipykernel>=7.2.0",
     "jupyter>=1.1.1",
+    "pytest>=8.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -15,6 +15,11 @@ class BaseProvider(ABC):
         user_content: str,
         model: str,
         max_tokens: int,
+        timeout: int | None = None,
     ) -> str | None:
-        """Send a completion request. Return the raw text response or None on failure."""
+        """Send a completion request. Return the raw text response or None on failure.
+
+        `timeout` overrides the provider's configured request timeout for calls
+        that legitimately take longer (e.g. generating long-form content).
+        """
         raise NotImplementedError

@@ -13,18 +13,26 @@ logger = logging.getLogger("dealcourier.scrapers.ricardo")
 RICARDO_API_URL = "https://www.ricardo.ch/api/mfa/search"
 
 
+def _to_int(value) -> int | None:
+    """Coerce a Ricardo price field to int, or None if absent/unparseable."""
+    if value is None:
+        return None
+    try:
+        return int(float(value))
+    except (ValueError, TypeError):
+        return None
+
+
 class RicardoScraper(BaseScraper):
     platform = "ricardo"
 
-    def __init__(self, timeout: int = 30, delay: float = 1.0):
+    def __init__(self, timeout: int = 30):
         from dealcourier.config import get_config
         cfg = get_config()
         self.timeout = timeout
         self.delay = cfg.ricardo_delay_seconds
         self.max_terms = cfg.ricardo_max_terms
-        self.auction_max_hours = cfg.ricardo_auction_max_hours
-        self.include_auctions = cfg.ricardo_include_auctions
-        self.include_buy_now = cfg.ricardo_include_buy_now
+        self.auction_min_hours = cfg.ricardo_auction_min_hours
         self._client = httpx.Client(
             timeout=timeout,
             headers={
@@ -61,20 +69,21 @@ class RicardoScraper(BaseScraper):
             return []
 
         results = []
-        skipped_auctions = 0
+        stats = {"ending_too_soon": 0}
         for article in articles:
-            listing = self._parse_article(article)
-            if listing is None and article.get("hasAuction"):
-                skipped_auctions += 1
+            listing = self._parse_article(article, stats)
             if listing is not None:
                 results.append(listing)
 
-        if skipped_auctions:
-            logger.info(f"Ricardo '{term}': skipped {skipped_auctions} auctions not ending soon")
+        if stats["ending_too_soon"]:
+            logger.info(
+                f"Ricardo '{term}': skipped {stats['ending_too_soon']} auctions "
+                f"ending within {self.auction_min_hours}h"
+            )
 
         return results
 
-    def _parse_article(self, article: dict) -> RawListing | None:
+    def _parse_article(self, article: dict, stats: dict) -> RawListing | None:
         try:
             article_id = str(article.get("id", ""))
             if not article_id:
@@ -84,22 +93,16 @@ class RicardoScraper(BaseScraper):
             if not title:
                 return None
 
-            # --- Auction / Buy-now filtering ---
-            is_auction = article.get("hasAuction", False)
-            has_buy_now = article.get("hasBuyNow", False)
-
-            # Skip buy-now-only if disabled
-            if has_buy_now and not is_auction and not self.include_buy_now:
-                return None
+            # A Ricardo listing can be an auction, a Sofortkauf, or BOTH.
+            # Both flags are recorded so downstream filters can tell a pure
+            # auction (bid only, has a deadline) from a hybrid you could buy
+            # outright right now.
+            is_auction = bool(article.get("hasAuction", False))
+            has_buy_now = bool(article.get("hasBuyNow", False))
 
             auction_end_at: datetime | None = None
 
-            # Handle auctions
             if is_auction:
-                if not self.include_auctions and not has_buy_now:
-                    return None
-
-                # Parse end date for any auction (used for auction_end_at and filtering)
                 end_date_str = article.get("endDate")
                 parsed_end: datetime | None = None
                 if end_date_str:
@@ -110,35 +113,31 @@ class RicardoScraper(BaseScraper):
                     except (ValueError, TypeError):
                         parsed_end = None
 
-                # Auction-only (no buy-now): check end time
+                # Register long-running auctions -- one ending in three weeks is
+                # exactly what we want on the radar early -- but drop those
+                # ending too soon to realistically act on. A hybrid is exempt:
+                # its buy-now price stays available regardless of the auction.
                 if not has_buy_now:
                     if parsed_end is None:
                         return None
                     now = datetime.now(timezone.utc)
                     hours_left = (parsed_end - now).total_seconds() / 3600
-                    if hours_left > self.auction_max_hours:
+                    if hours_left < self.auction_min_hours:
+                        stats["ending_too_soon"] += 1
                         return None
 
                 if parsed_end is not None:
                     # Store as naive UTC (DB column is DATETIME without tz)
                     auction_end_at = parsed_end.astimezone(timezone.utc).replace(tzinfo=None)
 
-            # Price: prefer buyNowPrice, fall back to bidPrice for near-ending auctions
-            price = None
-            buy_now = article.get("buyNowPrice")
-            bid = article.get("bidPrice")
-            if buy_now is not None:
-                try:
-                    price = int(float(buy_now))
-                except (ValueError, TypeError):
-                    pass
-            if price is None and bid is not None:
-                try:
-                    price = int(float(bid))
-                except (ValueError, TypeError):
-                    pass
-
-            if not price or price <= 0:
+            # Price semantics differ by kind, and this matters for valuation:
+            # a buy-now price is what you'd actually pay, whereas a bid price is
+            # only the *current* bid and will rise. Prefer buyNowPrice whenever
+            # the listing has one -- including hybrids.
+            price = _to_int(article.get("buyNowPrice")) if has_buy_now else None
+            if price is None:
+                price = _to_int(article.get("bidPrice"))
+            if price is None or price < 0:
                 return None
 
             # Image
@@ -172,6 +171,7 @@ class RicardoScraper(BaseScraper):
                 postcode=postcode,
                 location=location or None,
                 auction_end_at=auction_end_at,
+                has_buy_now=has_buy_now,
             )
         except Exception as e:
             logger.debug(f"Failed to parse Ricardo article: {e}")

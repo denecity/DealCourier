@@ -17,19 +17,20 @@ The interface is a self-hosted web dashboard (no cloud, no phone app). You run i
 4. [Configuration reference](#configuration-reference)
 5. [Setting up a product search](#setting-up-a-product-search)
 6. [The dashboard tabs](#the-dashboard-tabs)
-7. [Notifications](#notifications)
-8. [Troubleshooting](#troubleshooting)
+7. [Project layout](#project-layout)
+8. [Notifications](#notifications)
+9. [Troubleshooting](#troubleshooting)
 
 ---
 
 ## How it works
 
 1. You describe what you're hunting for as a **Search Item** in the web UI (e.g. "RTX 4060").
-2. On a schedule, DealCourier asks the AI to generate dozens of **search-term variations** (brand names, misspellings, German/English, colloquial terms).
-3. It scrapes the enabled marketplaces with those terms and stores every new listing in a local SQLite database.
-4. Each new listing is sent to the AI, which returns an estimated fair value (CHF), a confidence score, detected included components, and the result of any custom filters you defined.
+2. The AI generates a large pool of **search-term variations** (brand names, misspellings, German/English, colloquial terms). The pool is generated once and kept, so each term can build up a track record.
+3. Every run, each marketplace is given a slice of that pool, sampled by how many *relevant* listings each term has actually turned up on that marketplace. Marketplaces are scraped concurrently, and every new listing is stored in a local SQLite database and queued for evaluation the moment it's found — not at the end of the run.
+4. Each new listing is sent to the AI, which returns whether it's even the right kind of product, an estimated fair value (CHF), a confidence score, detected included components, and the result of any custom filters you defined.
 5. Listings that pass your price / profit / value-factor / custom-filter thresholds are marked **passed**.
-6. Passed listings trigger a **Discord webhook** notification (if configured) with price, estimated value, profit, value factor, distance from Zurich and a link.
+6. Passed listings trigger a **Discord webhook** notification (if configured) with price, estimated value, profit, value factor, distance from your location and a link.
 
 Everything runs locally. The only thing that leaves your machine is the listing text sent to your AI provider for valuation, and the Discord webhook call.
 
@@ -108,7 +109,7 @@ Web dashboard: http://192.168.1.42:8000
 
 Open it in your browser (locally `http://127.0.0.1:8000`). The database and log directories are created automatically on first run, and the default AI prompt templates are seeded.
 
-> **First run note:** the scheduler starts but does **not** scrape immediately by default (`run_scrape_on_start: false`). After creating your first Search Item, go to the **Schedule** tab and click **Run Scrape**, or set `run_scrape_on_start: true` in `config.yaml`.
+> **First run note:** the scheduler starts but does **not** scrape immediately — the first cycle runs one interval later. After creating your first Search Item, go to the **Schedule** tab and click **Run Scrape** to kick one off right away.
 
 ### One-click launchers
 - **Windows:** double-click **`start.bat`** (or run it from a terminal).
@@ -131,6 +132,7 @@ DealCourier sends requests to any endpoint that speaks the OpenAI **Chat Complet
 | `base_url` | Provider's OpenAI-compatible base URL | `https://openrouter.ai/api/v1` |
 | `default_model` | Model id for the high-volume listing-evaluation pass | `deepseek-v4-flash` |
 | `terms_model` | Model id for the low-frequency search-term generation. Empty = reuse `default_model` | `z-ai/glm-5.2` |
+| `search_item_model` | Model id for the **Generate with AI** search-item builder. Runs once per new hunt and writes a whole config plus a long knowledge base, so this is the one worth spending on. Empty = reuse `terms_model` | `anthropic/claude-opus-5` |
 | `ai_max_tokens` | Max tokens per AI response | `4096` |
 | `ai_request_timeout_seconds` | HTTP timeout for AI calls | `60` |
 
@@ -145,33 +147,69 @@ DealCourier sends requests to any endpoint that speaks the OpenAI **Chat Complet
 | Together | `https://api.together.xyz/v1` | `meta-llama/...` |
 | Ollama (local) | `http://localhost:11434/v1` | `llama3.2` |
 
-**How the key is read** (`src/dealcourier/config.py`): on startup `load_config()` reads `config.yaml` with PyYAML, maps each key onto the `Config` dataclass, resolves `${VAR}` references from the environment, then applies environment overrides (`API_KEY`, `BASE_URL`, `DISCORD_WEBHOOK_URL`, `DEALCOURIER_HOST/PORT/DB`). `python-dotenv` loads `.env` first. The single provider client (`src/dealcourier/ai/providers/openai_compatible_provider.py`) is built once from `api_key` + `base_url` and reused for every call; only the `model` field changes between the eval pass (`default_model`) and term generation (`terms_model`).
+**How the key is read** (`src/dealcourier/config.py`): on startup `load_config()` reads `config.yaml` with PyYAML, maps each key onto the `Config` dataclass, resolves `${VAR}` references from the environment, then applies environment overrides (`API_KEY`, `BASE_URL`, `DISCORD_WEBHOOK_URL`, `DEALCOURIER_HOST/PORT/DB`). `python-dotenv` loads `.env` first. The single provider client (`src/dealcourier/ai/providers/openai_compatible_provider.py`) is built once from `api_key` + `base_url` and reused for every call; only the `model` field changes between the eval pass (`default_model`), term generation (`terms_model`), and search-item generation (`search_item_model`).
 
 **Cost tip:** because all calls go to one OpenAI-compatible backend, you can pick any cheap model for the bulk eval pass and a smarter one for term generation — both billed by the same provider. Search-term generation runs once per scrape cycle per search item (cheap), while every new listing triggers one eval call (the cost driver), so keep `default_model` cheap.
 
 ### Would an OpenRouter key work "exactly as well"?
 Yes — and that's now the default. OpenRouter speaks the OpenAI Chat Completions API, so DealCourier treats it like any other OpenAI-compatible backend. The only thing to watch is the **model id format**: OpenRouter expects `vendor/model` (e.g. `z-ai/glm-5.2`, `deepseek/deepseek-chat`), whereas a direct OpenAI/DeepSeek key uses bare model names. Set `base_url` and the model ids to match your provider and it just works.
 
+### Location
+`home_postcode` (default `"8001"`, Zurich HB) — every listing's distance is measured from this Swiss postcode. Distances come from a bundled GeoNames dataset of all ~3,375 Swiss and Liechtenstein postal codes (`src/dealcourier/data/swiss_postcodes.csv`), so no network call or API key is involved. A postcode that isn't in the dataset (a German or French border town, say) yields **no** distance rather than a guessed one — it shows as `-`.
+
+Refresh the dataset with `uv run python scripts/update_postcodes.py`. After changing `home_postcode`, run `uv run python scripts/recompute_distances.py` to re-measure listings already in the database.
+
+### UI
+`theme` — the dashboard colour theme, one of `midnight` (default dark), `daylight` (light), `vaporwave`, `cottoncandy`, `matrix`, `sepia`, `cyberpunk`, `abyss`. Pick it from the dropdown in the top-right of the dashboard and it's written straight back to `config.yaml`, so the choice follows you across browsers and machines instead of living in one browser's local storage. Edit the key by hand if you prefer; the UI picks it up on next load.
+
 ### Server
 `host` (`0.0.0.0` = expose on LAN), `port` (default `8000`), `database_path`, `log_file`, `log_level`.
 
 ### Scheduler
-`scrape_interval_minutes` (default `60`), `term_regeneration_interval_hours` (default `24`), `run_scrape_on_start` (default `false`). The interval can also be changed at runtime from the Schedule tab and is persisted across restarts.
+`scrape_interval_minutes` (default `60`), `eval_workers` (default `2`). The interval is normally set from the **Schedule** tab, which persists it across restarts and shows the value the scheduler is actually running at. The first cycle fires one interval after startup, not immediately.
+
+The Schedule tab also has a real **pause/resume**, likewise persisted — a paused schedule stays paused across a restart rather than quietly resuming.
+
+`eval_workers` is the number of background threads that evaluate listings **while scraping is still running** — listings are queued the moment they're inserted, so the AI works through tutti's results while ricardo is still sleeping between its rate-limited requests. Raise it only if your provider's rate limit allows more concurrent requests; each worker is one in-flight AI call.
 
 ### Scraper tuning
 Per-marketplace request delays and term limits. Defaults are polite to avoid rate limiting. Ricardo in particular needs a long delay (`ricardo_delay_seconds: 30`).
 
+| Key | Meaning | Default |
+|---|---|---|
+| `parallel_platforms` | Scrape a search item's marketplaces concurrently. A cycle then takes as long as the slowest one instead of the sum. Concurrency is *between* marketplaces only — never within one, so the per-site delays are still honoured | `true` |
+| `platform_time_budget_minutes` | Roughly how long one marketplace may spend on one search item. Decides how many terms get sampled from the pool: `budget / (delay + measured request time)`. `0` = query the whole pool | `20.0` |
+| `term_tail_min_yield` | Stop querying once the terms left are expected to turn up fewer than this many relevant listings between them. Terms without a track record are never trimmed. `0` = always query the full budget | `0.25` |
+
+**Ricardo auctions.** Whether auctions and free listings are kept is set **per search item** (the *Include auctions* / *Include free* checkboxes), not globally. Auctions are registered regardless of how far out they end — a lot ending in three weeks is exactly what you want on the radar early — but `ricardo_auction_min_hours` (default `12`) drops any auction ending sooner than that, since there's no point being notified about something you can't realistically bid on in time. Set it to `0` to keep everything that hasn't already ended. Listings that are *both* an auction and a Sofortkauf count as buyable, so they survive even with auctions turned off. Note that an auction's recorded price is its *current bid*, so a long-running auction's value factor is optimistic and will decay as bids come in.
+
+### Which search terms actually work
+A term that finds nothing still costs a query — 30 seconds of every run on ricardo. So DealCourier scores each `(search item, marketplace, term)` combination and spends its query budget on the ones that pay.
+
+- **The reward is relevance, not volume.** A broad term committing 200 listings of the wrong product ranks *below* a precise one committing 20 of the right one. That's what the AI's `is_relevant` verdict is for; deal quality is deliberately excluded, since a bad price is a property of the market that day, not of the term.
+- **Old evidence decays**, so a term that stopped working stops being picked, with a half-life of about seven runs.
+- **Selection is weighted random sampling, not a ranking.** A deterministic top-N would lock onto whatever won first.
+- **Nothing gets permanently buried.** Terms without enough runs to have a real score are always queried, and a share of every run re-tests whatever has gone longest without being tried — so a term that was dead last month can come back when the market shifts.
+
+Expect roughly a day at the default hourly cadence before the scores mean much; until then everything is treated as untested and simply queried. Open **Search Config → Effectiveness** on any search item to see the per-term numbers.
+
 ### Notifications (Discord)
 `discord_enabled`, `discord_webhook_url`, plus optional gating filters: `discord_min_value_factor`, `discord_min_profit`, `discord_max_distance_km`. See [Notifications](#notifications).
 
-### Global filters
-`global_min_price` / `global_max_price` (applied to all search items before AI eval; `0` = no limit), `skip_free_listings`.
+### Testing
+`uv sync --group dev` then `uv run pytest`. The suite covers the scrape cycle's per-run counters, the per-item filters, scraper parsing, the config writer, and schema migrations from the previous release — no network or API key needed.
 
 ---
 
 ## Setting up a product search
 
 Go to the **Search Config** tab → **+ New Search Item**. A modal opens with the following fields.
+
+### Let the AI fill it in
+
+The fastest way to set one up is the **✦ Generate with AI** button at the top of the modal. Describe the hunt in plain language — *"I want to flip mechanical sewing machines, mostly Bernina and Pfaff, budget up to 400 CHF, only working machines"* — and the AI writes **every** field below: name, platforms, both search-term prompts and counts, price/profit/factor thresholds, the evaluation hint, the custom filters, and a full markdown Knowledge Base with brand tiers and typical Swiss used prices.
+
+Nothing is saved automatically. The draft lands in the form for you to review and edit, and you save it like any other item. It takes up to a minute, since it writes several hundred words of knowledge base, but it's a single call that runs once per new hunt — so point `search_item_model` in `config.yaml` at the best model you have access to. Left empty it falls back to `terms_model`, then `default_model`.
 
 ### Fields
 
@@ -185,6 +223,8 @@ Go to the **Search Config** tab → **+ New Search Item**. A modal opens with th
 | **Min Price / Max Price (CHF)** | Hard price bounds applied *before* the AI is called (saves tokens on obviously out-of-range listings). |
 | **Min Profit (CHF)** | Only listings whose `estimated_value − price` is at least this are marked passed. |
 | **Min Value Factor** | Only listings whose `estimated_value / price` is at least this are marked passed. `1.5` = item is worth ≥1.5× the asking price. |
+| **Include → Auctions** | On by default. Off drops **auction-only** listings. A Ricardo listing that is *both* an auction and a Sofortkauf is always kept — you can buy it outright, so it isn't really an auction from your side. |
+| **Include → Free items** | Off by default. On keeps listings priced at 0 CHF (*Gratis*, *zu verschenken*). These are scraped either way; this decides whether they survive filtering. |
 | **Evaluation Hint** | Extra context appended to every eval call for this item. E.g. *"Desktop GPU only; typical new price ≈ 300 CHF; full value only with original box."* |
 | **Knowledge Base** | Long-form reference material (markdown) prepended to every eval call. Great for niche categories where the model needs brand tiers, model lineups, condition guides, typical used prices. Because it's a stable prefix reused across every listing for this item, providers with prefix caching serve it at the cheap cache-hit rate after the first call. |
 | **Custom Filters (one per line)** | Yes/no questions the AI answers per listing. Each must produce `{"passed": bool, "reason": "..."}`. A listing passes only if **every** filter passes. E.g. `Is this a standalone desktop GPU? Return true if yes.` / `Is this a laptop? Return false.` |
@@ -205,25 +245,103 @@ After saving, click **Regenerate Terms** to preview what the AI came up with, th
 
 ## The dashboard tabs
 
-- **Listings** — Every scraped listing, with filters by platform, pass/fail status, price range, and sortable by date/price/estimated value/value factor/confidence/distance. Each card shows the AI's reasoning, components detected, and a link to the listing. Use **Unpass** on a card to manually throw out a listing the AI wrongly accepted.
-- **Search Config** — Create / edit / delete Search Items (see above). **Regenerate Terms** triggers a fresh search-term generation for that item. The cached terms and their last-generated timestamp are shown.
-- **Prompts** — Edit the system and user (Jinja2) prompt templates that drive search-term generation and listing evaluation. Useful for tuning how the AI reasons about value or what JSON it must return. Changes apply on the next scrape/eval cycle. The **Test** button renders a prompt with sample data and shows the AI's raw response.
-- **Schedule** — Scheduler status and next-run times. **Actions:** *Run Scrape* (trigger an immediate cycle), *Eval All Unevaluated* (re-evaluate everything in the DB that was never evaluated), *Clear All Listings* (wipe the listings table), and a field to **set the scrape interval in minutes** (persisted across restarts). **Enabled Shops** lets you globally toggle Tutti/Ricardo/Anibis on or off. Below, the **Scrape Runs** history shows each cycle's found/new/evaluated/passed/notified counts and any errors.
+- **Listings** — Every scraped listing, with filters by **search item** (so hunting product A doesn't surface product B — each card is also badged with the item that found it), platform, pass/fail status, price range, **max distance in km**, and **max hours until auction end**; sortable by date/price/estimated value/value factor/confidence/distance. The distance filter is strict — a listing with no known distance is not shown as "within X km". The auction filter only bounds things that actually have a deadline: Sofortkäufe and classifieds stay visible (nothing is expiring on them), auctions ending later than the threshold are hidden, and auctions that already ended are dropped. Each card shows the AI's reasoning, components detected, and a link to the listing. Use **Unpass** on a card to manually throw out a listing the AI wrongly accepted.
+- **Search Config** — Create / edit / delete Search Items (see above). **✦ Generate with AI** drafts a complete item — including its Knowledge Base — from a one-line description. **Regenerate Terms** triggers a fresh search-term generation for that item. The cached terms and their last-generated timestamp are shown.
+- **Prompts** — Edit the system and user (Jinja2) prompt templates that drive search-term generation, listing evaluation, and AI search-item generation. An edited prompt is tagged **Customized** and is never overwritten by the defaults DealCourier ships with, including across restarts; **Reset** puts it back and re-subscribes it to future default updates. Each prompt also has a **Model** dropdown, populated live from your provider's model list, that sets which model that prompt runs on — `listing_evaluation` → `default_model`, `search_generation` → `terms_model`, `search_item_generation` → `search_item_model`. Selecting one writes the value straight into `config.yaml` (comments and formatting preserved) and takes effect immediately, no restart. Choosing **Inherit** clears the key so it falls back down the chain. Useful for tuning how the AI reasons about value or what JSON it must return. Changes apply on the next scrape/eval cycle. The **Test** button renders a prompt with sample data and shows the AI's raw response.
+- **Schedule** — Everything about *when* scraping happens, and what happened. The status card shows Active/Paused, a live countdown to the next run, and the interval as a set of presets (plus a custom box) pre-filled with what the scheduler is really doing. **Run now** triggers an immediate cycle; **Pause schedule** actually pauses it. While a cycle is running, a small progress card appears with an overall bar and one row per marketplace showing how far through its search terms it is — a 30-minute Ricardo scrape is otherwise completely silent. Below: a summary strip (success rate, median duration, new listings, passed/notified over the last 50 runs), a trend chart, and the run history. **Click any run to expand it** for the per-marketplace breakdown — terms used, found, new, relevant, passed, and how long that marketplace took — plus any error.
+- **Analytics** — Per search item, selectable from a dropdown. Funnel from scraped to notified, relevance and pass rates, value-factor/confidence/distance distributions, per-marketplace hit rates, runs over time, and best/worst search terms. See [Which search terms actually work](#which-search-terms-actually-work).
+- **Settings** — Notifications (webhook, thresholds, test send), **per-hunt Discord channels**, marketplace on/off toggles, and most of `config.yaml`: models, evaluation, location, scraping and per-marketplace tuning. Fields that are only read at startup are marked *restart required*. `host`, `port` and `database_path` stay in the file — changing where the process binds from a page it is serving can only half-apply.
 - **Products** — The auto-built product knowledge base. As listings get evaluated, detected components and their values are aggregated here into a running reference of market prices and value trends. This is the same knowledge the eval pass consults via `get_product_context`.
-- **Logs** — Live, filterable log stream (by level and free-text search) with an auto-scroll toggle. Mirrors what's written to `logs/dealcourier.log`.
+- **Logs** — Live, filterable log stream (by level and free-text search) with an auto-scroll toggle. Mirrors what's written to `logs/dealcourier.log`. Lines from a background evaluation worker are tagged with the thread that produced them (`eval-1`, `eval-2`), so concurrent evaluations can be told apart. `log_level` in `config.yaml` controls verbosity here and on the console; the console output is colour-coded by level and subsystem.
+
+---
+
+## Project layout
+
+```
+src/dealcourier/
+├── main.py               entry point: config → db → logging → eval workers → scheduler → web
+├── config.py             Config dataclass, YAML load, comment-preserving writes
+├── settings.py           runtime settings in the DB (shop toggles, scrape interval)
+├── timeutil.py           utc_now(); every stored datetime is naive UTC
+├── distance.py           postcode → km from home_postcode
+├── data/                 bundled GeoNames CH+LI postcode dataset (CC BY 4.0)
+├── ai/
+│   ├── client.py         single_message(): one chat completion → parsed JSON
+│   ├── evaluator.py      scores a listing and applies the filters
+│   ├── generation.py     writes config: search terms, full search-item drafts
+│   ├── prompts.py        DEFAULT_PROMPTS, seeding, reset
+│   └── providers/        OpenAI-compatible backend (any vendor)
+├── scrapers/             base (shared price parsing) + tutti / ricardo / anibis
+├── db/                   SQLAlchemy models, engine (WAL), column migrations
+├── scheduler/
+│   ├── runner.py         APScheduler jobs: scrape → queue → notify
+│   └── eval_queue.py     worker pool evaluating listings during the scrape
+├── knowledge/products.py auto-built product price knowledge
+├── notifications/        Discord webhook
+└── web/
+    ├── app.py            FastAPI app, router registration, /static mount
+    ├── routers/          dashboard, search_items, settings, prompts, scheduler, logs
+    └── frontend/
+        ├── templates/index.html   markup only
+        └── static/css, static/js  one JS file per panel, see below
+scripts/                  update_postcodes.py, recompute_distances.py
+tests/                    pytest suite (no network or API key required)
+```
+
+**The dashboard is plain HTML/CSS/JS with no build step** — FastAPI serves the files directly. The scripts are *classic* scripts, not ES modules, because the markup uses inline `onclick` handlers that need functions on the global scope. That makes load order significant, and `index.html` lists them in dependency order:
+
+| File | Role |
+|---|---|
+| `core.js` | Shared globals (`API`, `currentPage`). Must load first. |
+| `utils.js` | `esc`, date/duration helpers, `closeModal` |
+| `theme.js` | Theme list and picker |
+| `listings.js` / `search-items.js` / `prompts.js` / `schedule.js` / `products.js` / `logs.js` | One file per dashboard tab |
+| `main.js` | Tab switching, stats bar, boot. **Must load last** — its init calls depend on every other file. |
+
+If you add a script, add it to the list at the bottom of `index.html`, before `main.js`.
 
 ---
 
 ## Notifications
 
-DealCourier notifies via a **Discord webhook** (Pushbullet support has been removed — the self-hosted web UI is the interface).
+Passed listings are pushed to a **Discord channel** via a webhook.
 
-To enable:
-1. In Discord: channel → *Edit Channel* → *Integrations* → *Webhooks* → *New Webhook* → copy the URL.
-2. Put the URL in `config.yaml` (`discord_webhook_url`) or `.env` (`DISCORD_WEBHOOK_URL`), and set `discord_enabled: true`.
-3. Optionally set `discord_min_value_factor`, `discord_min_profit`, `discord_max_distance_km` to only notify on the best deals.
+### Setting it up
 
-Notifications are color-coded by value factor (green ≥2×, orange ≥1.5×, blue otherwise) and include price, estimated value, profit, confidence, platform, location and distance from Zurich.
+1. In Discord: channel → *Edit Channel* → *Integrations* → *Webhooks* → *New Webhook* → **Copy Webhook URL**.
+2. In the dashboard, open the **Schedule** tab → **Notifications** card.
+3. Paste the URL into **Webhook URL**, flip **Enabled** on, hit **Save**.
+4. Hit **Send Test**. A message should appear in the channel within a second.
+
+The URL is a bearer credential — anyone holding it can post to your channel. It's stored in `config.yaml` (gitignored), masked in the UI after saving, redacted in the logs, and **never sent back to the browser**; the dashboard only ever learns whether *a* webhook is configured. If you'd rather keep it out of the config file entirely, set `DISCORD_WEBHOOK_URL` in `.env` instead — environment variables win over the file.
+
+### Status badge
+
+The card's badge says exactly why nothing is arriving:
+
+| Badge | Meaning |
+|---|---|
+| **No webhook** (red) | No URL configured. |
+| **Disabled** (yellow) | URL is set but `discord_enabled` is off — nothing will send. |
+| **Active** (green) | Working. Shows how many passed listings are queued for the next cycle. |
+
+**Send Test** deliberately ignores the thresholds below — it checks the webhook itself, not your filter settings, and reports Discord's actual response (401 revoked, 404 deleted, 429 rate-limited).
+
+### Thresholds
+
+`min_value_factor`, `min_profit` and `max_distance_km` gate which passed listings are worth a push (`0` = off for each). They're **strict about unknowns**: if you set a 25 km bound and a listing's location can't be resolved, it is *not* notified, because it isn't known to qualify. Same for profit when the AI produced no estimated value.
+
+### What an alert looks like
+
+Deliberately compact — these are read on a phone, and an alert that fills the screen is worse than one you can scan:
+
+> **[De'Longhi Pinguino mobile Klimaanlage](#)**
+> **250 CHF**  ·  2.4x value  ·  12 km
+
+The title links straight to the listing and the photo sits alongside as a thumbnail. Colour-coded by value factor (green ≥2×, orange ≥1.5×, blue otherwise). Unknown values are left out rather than shown as "N/A".
+
+Estimated value, profit, confidence, platform, location and the AI's reasoning are all one tap away in the dashboard, so they're not repeated here.
 
 ---
 
@@ -239,3 +357,12 @@ Notifications are color-coded by value factor (green ≥2×, orange ≥1.5×, bl
 ---
 
 *DealCourier is a personal project. Use scraping responsibly and respect each marketplace's terms of service.*
+
+---
+
+## Data attribution
+
+Postal-code coordinates come from [GeoNames](https://www.geonames.org/), used under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bundled extract lives at
+`src/dealcourier/data/swiss_postcodes.csv` and can be regenerated with
+`python scripts/update_postcodes.py`.

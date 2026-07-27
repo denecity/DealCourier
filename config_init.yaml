@@ -34,13 +34,27 @@ base_url: "https://openrouter.ai/api/v1"
 # Model ids understood by your provider. `default_model` is used for the
 # high-volume listing-evaluation pass; `terms_model` is used for the
 # low-frequency search-term generation (leave empty to reuse default_model).
+# `search_item_model` is used by the "Generate with AI" button in the Search
+# Config tab, which writes a whole search item plus a long knowledge base --
+# worth pointing at your strongest model, since it runs once per new hunt.
+# Each falls back to the previous: search_item_model -> terms_model -> default_model.
 default_model: "deepseek-v4-flash"
 terms_model: "z-ai/glm-5.2"
+search_item_model: ""
 
 ai_max_tokens: 4096
 ai_request_timeout_seconds: 60
 
 discord_webhook_url: ""           # optional, see Notifications section below
+
+# ─── UI ──────────────────────────────────────────────
+# Dashboard colour theme. Also settable from the picker in the top-right of the
+# web UI, which writes your choice back here. One of:
+#   midnight | daylight | vaporwave | cottoncandy | matrix | sepia | cyberpunk | abyss
+theme: "midnight"
+
+# Distances are measured from this Swiss postcode (default: Zurich HB).
+home_postcode: "8001"
 
 # ─── Server ──────────────────────────────────────────────
 host: "127.0.0.1"                 # use "0.0.0.0" to expose on your LAN
@@ -51,24 +65,45 @@ log_level: "INFO"                 # DEBUG, INFO, WARNING, ERROR
 
 # ─── Scheduler ──────────────────────────────────────────────
 scrape_interval_minutes: 60        # how often to run a scrape cycle
-term_regeneration_interval_hours: 24  # how often to regenerate search terms
-run_scrape_on_start: false         # run a scrape immediately on startup
+eval_workers: 2                       # threads evaluating listings while scraping continues
 
 # ─── Scraper: Global ──────────────────────────────────────
 request_timeout_seconds: 30        # HTTP timeout for all scrapers
-request_delay_seconds: 1           # fallback delay (overridden per-shop below)
+parallel_platforms: true           # scrape a search item's platforms concurrently
+                                   # (a cycle then takes as long as the slowest
+                                   #  platform, not the sum of all of them)
+platform_time_budget_minutes: 20.0 # roughly how long one platform may spend on one
+                                   # search item. Decides how many search terms get
+                                   # sampled from the pool; the most effective terms
+                                   # are picked first. 0 = query the whole pool.
+# ─── Search-term scoring ──────────────────────────────────
+# The bandit that decides which of the generated search terms are worth querying.
+# Over-pruning is the expensive mistake and an invisible one: a term that stops
+# being queried can never prove itself again.
+term_decay: 0.9                    # how much of a term's history survives each run
+                                   # (0.9 ≈ a half-life of 7 runs)
+term_min_observations: 3           # runs before a term stops being force-included
+                                   # and starts being sampled on its score
+term_exploration_share: 0.10       # share of every run reserved for re-testing the
+                                   # least recently used terms
+term_tail_min_yield: 0.02          # stop querying once the remaining terms are expected
+                                   # to turn up fewer than this many relevant listings
+                                   # between them. 0 = always query the full budget.
+term_min_runs_before_trimming: 25  # ...but only once a term has this many runs behind
+                                   # it. On a settled hunt a good term reads zero for
+                                   # many runs in a row, so a low value here prunes
+                                   # nearly the whole pool.
 
 # ─── Scraper: Tutti ──────────────────────────────────────
 tutti_delay_seconds: 2.0           # seconds between requests
 tutti_max_terms: 0                 # max search terms to use (0 = no limit)
-tutti_results_per_page: 30         # listings per search page
 
 # ─── Scraper: Ricardo ──────────────────────────────────────
 ricardo_delay_seconds: 30.0       # seconds between requests (aggressive rate limiting)
 ricardo_max_terms: 0               # max search terms to use (0 = no limit)
-ricardo_auction_max_hours: 48.0    # include auctions ending within this many hours
-ricardo_include_auctions: true     # set false to skip ALL auctions entirely
-ricardo_include_buy_now: true      # include buy-now listings
+ricardo_auction_min_hours: 12.0    # skip auctions ending sooner than this many hours
+                                   # (long-running auctions are always registered;
+                                   #  0 = keep even auctions ending in minutes)
 
 # ─── Scraper: Anibis ──────────────────────────────────────
 anibis_delay_seconds: 2.0          # seconds between requests
@@ -82,7 +117,3 @@ discord_min_value_factor: 0.0      # only notify if value_factor >= this (0 = no
 discord_min_profit: 0             # only notify if profit >= this CHF (0 = no filter)
 discord_max_distance_km: 0.0       # only notify if distance <= this km (0 = no filter)
 
-# ─── Filters ──────────────────────────────────────
-global_min_price: 0               # skip listings below this price (0 = no filter)
-global_max_price: 0               # skip listings above this price (0 = no filter)
-skip_free_listings: true          # skip listings with price = 0

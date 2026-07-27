@@ -1,79 +1,17 @@
-"""Listing evaluation pipeline using an OpenAI-compatible chat API."""
+"""Listing evaluation: score a scraped listing and decide if it passes.
+
+Generation of search terms and search-item drafts lives in `generation.py`.
+"""
 
 import logging
-from datetime import datetime
-
-from sqlalchemy import select
 
 from dealcourier.ai.client import single_message
 from dealcourier.ai.prompts import get_prompt, render_prompt
-from dealcourier.config import get_config
 from dealcourier.db.engine import get_session
 from dealcourier.db.models import Listing, SearchItem
 from dealcourier.knowledge.products import get_product_context, update_product_knowledge
 
 logger = logging.getLogger("dealcourier.ai.evaluator")
-
-
-def generate_search_terms(search_item: SearchItem) -> list[str]:
-    """Generate search term variations for a search item.
-
-    Uses `terms_model` when set, so search-term generation can target a
-    different (e.g. smarter) model than the high-volume listing-eval pass,
-    while still using the same OpenAI-compatible backend.
-    """
-    prompt = get_prompt("search_generation")
-    if prompt is None:
-        logger.error("search_generation prompt not found")
-        return [search_item.name]
-
-    user_content = render_prompt(
-        prompt.user_prompt_template,
-        name=search_item.name,
-        specific_prompt=search_item.search_terms_specific_prompt or "",
-        general_prompt=search_item.search_terms_general_prompt or "",
-        specific_count=search_item.search_terms_specific_count,
-        general_count=search_item.search_terms_general_count,
-    )
-
-    cfg = get_config()
-    terms_model = cfg.terms_model or None
-    if terms_model:
-        logger.info(
-            f"Generating terms for '{search_item.name}' via "
-            f"model={terms_model or cfg.default_model}"
-        )
-
-    result = single_message(
-        system=prompt.system_prompt,
-        user_content=user_content,
-        model=terms_model,
-    )
-
-    if result is None:
-        logger.warning(f"Failed to generate search terms for '{search_item.name}'")
-        return [search_item.name]
-
-    specific = result.get("specific_search_terms", [])
-    general = result.get("general_search_terms", [])
-    terms = [search_item.name] + specific + general
-
-    # Cache in DB
-    session = get_session()
-    try:
-        item = session.get(SearchItem, search_item.id)
-        if item:
-            item.cached_search_terms = terms
-            item.terms_generated_at = datetime.utcnow()
-            session.commit()
-    except Exception as e:
-        session.rollback()
-        logger.error(f"Failed to cache search terms: {e}")
-    finally:
-        session.close()
-
-    logger.info(f"Generated {len(terms)} search terms for '{search_item.name}'")
-    return terms
 
 
 def _build_eval_request(listing: Listing, session) -> dict | None:
@@ -87,9 +25,13 @@ def _build_eval_request(listing: Listing, session) -> dict | None:
     filters = []
     eval_hint = ""
     knowledge_base = ""
+    hunting_for = ""
     if listing.search_item_id:
         search_item = session.get(SearchItem, listing.search_item_id)
         if search_item:
+            # The relevance verdict is meaningless without telling the model
+            # what category is actually being hunted.
+            hunting_for = search_item.name or ""
             if search_item.custom_filters:
                 filters = search_item.custom_filters
             if search_item.eval_hint:
@@ -103,6 +45,7 @@ def _build_eval_request(listing: Listing, session) -> dict | None:
         description=listing.description or "",
         product_context=product_context,
         eval_hint=eval_hint,
+        hunting_for=hunting_for,
         filters=filters,
     )
 
@@ -155,6 +98,23 @@ def _apply_eval_result(listing: Listing, data: dict, session) -> bool:
     try:
         listing.evaluated = True
         listing.eval_reasoning = data.get("reasoning", "")
+        # Relevance is judged independently of every price threshold, so it is
+        # recorded before and regardless of the pass/fail computation below.
+        #
+        # But only when the model was actually told what is being hunted. An
+        # orphaned listing (its search item was deleted, leaving search_item_id
+        # NULL) renders the prompt with no target, so the model has nothing to
+        # judge against and answers by describing the listing -- a monitor came
+        # back "relevant: gaming monitor". Those verdicts are noise, and NULL
+        # already means "no verdict", so record nothing.
+        judgeable = bool(
+            listing.search_item_id
+            and session.get(SearchItem, listing.search_item_id) is not None
+        )
+        relevant = data.get("is_relevant") if judgeable else None
+        listing.is_relevant = bool(relevant) if relevant is not None else None
+        reason = data.get("relevance_reason") if judgeable else None
+        listing.relevance_reason = str(reason)[:200] if reason else None
         listing.estimated_value = _parse_int(data.get("estimated_value"), 0)
         listing.confidence = _parse_float(data.get("confidence"), 0.0)
         listing.components = data.get("components", [])
@@ -235,16 +195,25 @@ def _apply_eval_result(listing: Listing, data: dict, session) -> bool:
 
 
 def _prefilter_hard(listing: Listing, search_item: SearchItem) -> tuple[bool, str | None]:
-    """Apply numeric thresholds that don't require AI judgment.
+    """Apply the checks that need no AI judgment.
 
-    Currently just price bounds — these are the only thresholds whose outcome
-    is fully determined by listing fields already in hand. Profit and
+    These are the thresholds fully determined by fields already in hand, so
+    failing one skips the AI call entirely and costs no tokens. Profit and
     value-factor thresholds depend on the AI's estimated_value, so they stay
     in _apply_eval_result.
 
-    Returns (passed, rejection_reason). passed=False means skip the AI call
-    entirely and mark the listing as filtered.
+    Returns (passed, rejection_reason). passed=False means mark the listing
+    filtered without calling the model.
     """
+    # A hybrid (auction + Sofortkauf) is still buyable outright, so only *pure*
+    # auctions are dropped when auctions are excluded.
+    if not search_item.include_auctions:
+        if listing.auction_end_at is not None and not listing.has_buy_now:
+            return False, "auction-only listing, include_auctions is off"
+
+    if not search_item.include_free and listing.price <= 0:
+        return False, "free listing, include_free is off"
+
     if search_item.min_price is not None and listing.price < search_item.min_price:
         return False, (
             f"price {listing.price} CHF below min_price "

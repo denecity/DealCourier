@@ -1,10 +1,10 @@
 """Product knowledge base for improving valuation accuracy."""
 
 import logging
-from datetime import datetime
 
 from sqlalchemy import select
 
+from dealcourier.timeutil import utc_now
 from dealcourier.db.engine import get_session
 from dealcourier.db.models import Product
 
@@ -86,13 +86,13 @@ def update_product_knowledge(
                 if old_value > 0:
                     existing.value_trend = round((value - old_value) / old_value, 3)
 
-                existing.last_updated = datetime.utcnow()
+                existing.last_updated = utc_now()
             else:
                 product = Product(
                     name=name,
                     estimated_value=value,
                     sample_count=1,
-                    last_updated=datetime.utcnow(),
+                    last_updated=utc_now(),
                 )
                 session.add(product)
 

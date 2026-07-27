@@ -15,12 +15,14 @@ def single_message(
     user_content: str,
     model: str | None = None,
     max_tokens: int | None = None,
+    timeout: int | None = None,
 ) -> dict | None:
     """Send a single chat completion and return the parsed JSON response.
 
     `model` defaults to `cfg.default_model` when not supplied. Pass a different
     model id (e.g. `cfg.terms_model`) to route a specific call to another model
-    on the same backend.
+    on the same backend. `timeout` overrides the configured request timeout for
+    calls that legitimately run long.
     """
     cfg = get_config()
     chosen_model = model or cfg.default_model
@@ -31,6 +33,7 @@ def single_message(
         user_content=user_content,
         model=chosen_model,
         max_tokens=max_tokens,
+        timeout=timeout,
     )
 
     if text is None:

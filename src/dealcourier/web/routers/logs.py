@@ -8,11 +8,14 @@ long, low-frequency scrape phases (e.g. ricardo's 30s inter-request
 delay): the file handler is unaffected by whatever the rest of the
 application is doing, so every log record reaches the file.
 
-Line format (must match the formatter in ``logging_setup.py``):
+Line format (must match ``logging_setup.FILE_FORMAT``):
 
-    %(asctime)s | %(levelname)-7s | %(name)s | %(message)s
+    %(asctime)s | %(levelname)-7s | %(threadName)-14s | %(name)s | %(message)s
 
-e.g. ``2026-07-16 20:21:10 | INFO    | dealcourier.scheduler | Scraping ricardo ...``
+e.g. ``2026-07-16 20:21:10 | INFO    | eval-1         | dealcourier.ai.evaluator | ...``
+
+Lines written before the thread column was added still parse -- the thread
+group is optional, so historical log files keep working.
 """
 
 import asyncio
@@ -33,12 +36,14 @@ router = APIRouter(tags=["logs"])
 # very large current log file.
 MAX_HISTORY_LINES = 20000
 
-# Matches the file-handler formatter exactly. The level field is
-# padded to 7 chars with spaces, so we strip trailing whitespace.
+# Matches the file-handler formatter. Level and thread are space-padded, so
+# both are stripped after capture. The thread column is optional so log files
+# written before it was introduced still parse instead of vanishing from the UI.
 LOG_LINE_RE = re.compile(
     r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
     r" \| (?P<level>\w+)\s*"
-    r" \| (?P<logger>[^|]+?)"
+    r"(?: \| (?P<thread>[^|]*?)\s*)?"
+    r" \| (?P<logger>[\w.]+?)\s*"
     r" \| (?P<message>.*)$"
 )
 
@@ -54,6 +59,7 @@ def _parse_line(line: str) -> dict | None:
     return {
         "timestamp": m.group("timestamp"),
         "level": m.group("level"),
+        "thread": (m.group("thread") or "").strip(),
         "logger": m.group("logger").strip(),
         "message": m.group("message"),
     }
@@ -134,6 +140,7 @@ def get_logs(
                 "id": start + i,
                 "timestamp": e["timestamp"],
                 "level": e["level"],
+                "thread": e["thread"],
                 "logger": e["logger"],
                 "message": e["message"],
             }

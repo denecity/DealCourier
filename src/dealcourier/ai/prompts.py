@@ -1,11 +1,11 @@
 """Prompt template management."""
 
 import logging
-from datetime import datetime
 
 from jinja2 import Template
 from sqlalchemy import select
 
+from dealcourier.timeutil import utc_now
 from dealcourier.db.engine import get_session
 from dealcourier.db.models import Prompt
 
@@ -43,21 +43,26 @@ DEFAULT_PROMPTS = [
                 },
             },
         },
-        "model": "",
     },
     {
         "name": "listing_evaluation",
         "description": "Evaluates marketplace listings for value, components, and custom filters in a single pass",
         "system_prompt": (
             "You are a used marketplace expert specializing in the Swiss market. "
-            "Your job is to estimate the fair market value of listings in CHF and "
-            "apply any provided filters. Consider condition, included components, "
+            "Your job has two independent parts. First, decide whether the "
+            "listing is the CATEGORY of product the user is hunting for -- this "
+            "is about the kind of item, NOT whether it is a good deal. A "
+            "correctly-matching product that is overpriced is still relevant. "
+            "Second, estimate its fair market value in CHF and apply any "
+            "provided filters. Consider condition, included components, "
             "current market trends, and typical Swiss used-market pricing. "
             "Be precise and conservative. Always return valid JSON with all "
             "required fields. estimated_value MUST be a positive integer (whole "
             "number in CHF, never null, never a string)."
         ),
         "user_prompt_template": (
+            "{% if hunting_for %}The user is hunting for: {{ hunting_for }}\n"
+            "Judge is_relevant against THAT category.\n\n{% endif %}"
             "Evaluate this marketplace listing:\n\n"
             "Title: {{ title }}\n"
             "Description: {{ description }}\n"
@@ -71,6 +76,10 @@ DEFAULT_PROMPTS = [
             "{% endif %}"
             "Respond ONLY with a JSON object, no markdown:\n"
             "{\n"
+            '  "is_relevant": <bool: is this the CATEGORY of item being hunted? '
+            'judge the kind of product only, ignore price entirely>,\n'
+            '  "relevance_reason": "<short phrase, e.g. \'portable AC unit\' or '
+            '\'car part, not an AC\'>",\n'
             '  "estimated_value": <int, CHF, must be > 0>,\n'
             '  "confidence": <float 0.0-1.0>,\n'
             '  "reasoning": "<one sentence>",\n'
@@ -88,8 +97,10 @@ DEFAULT_PROMPTS = [
         ),
         "response_schema": {
             "type": "object",
-            "required": ["estimated_value", "confidence", "reasoning"],
+            "required": ["is_relevant", "estimated_value", "confidence", "reasoning"],
             "properties": {
+                "is_relevant": {"type": "boolean"},
+                "relevance_reason": {"type": "string"},
                 "reasoning": {"type": "string"},
                 "estimated_value": {"type": "integer", "minimum": 1},
                 "confidence": {"type": "number", "minimum": 0, "maximum": 1},
@@ -98,13 +109,118 @@ DEFAULT_PROMPTS = [
                 "filters": {"type": "object"},
             },
         },
-        "model": "",
+    },
+    {
+        "name": "search_item_generation",
+        "description": "Turns a free-text request into a complete search item config, knowledge base included",
+        "system_prompt": (
+            "You are a Swiss second-hand market expert who configures automated "
+            "deal hunters for tutti.ch, ricardo.ch and anibis.ch. Given a short "
+            "free-text request from the user, you produce a COMPLETE hunt "
+            "configuration: thresholds, term-generation guidance, evaluation "
+            "hints, hard filters, and a reference knowledge base.\n\n"
+            "Rules:\n"
+            "- All prices are CHF and reflect the SWISS used market, which runs "
+            "higher than EU/US prices.\n"
+            "- Thresholds must be realistic: set them so genuinely good deals "
+            "pass and ordinary listings do not. Prefer conservative estimates.\n"
+            "- custom_filters are yes/no questions an AI answers per listing to "
+            "reject wrong-category or broken items. Phrase each so that TRUE "
+            "means 'keep this listing'. Write 2-5 of them.\n"
+            "- knowledge_base is long-form markdown reference material used to "
+            "price listings: brand tiers, model lineups with typical used price "
+            "ranges in CHF, what raises or destroys value, condition red flags, "
+            "and common accessories. Be specific and concrete -- name real "
+            "models and real numbers, not placeholders. Aim for 400-900 words.\n"
+            "- Pick platforms that actually carry the category: tutti (broad "
+            "classifieds), ricardo (auctions plus buy-now), anibis (classifieds).\n"
+            "- include_auctions: true unless the category is one where bidding is "
+            "pointless or the user clearly wants buy-now only. Listings that are "
+            "both an auction and a buy-now always count as buyable.\n"
+            "- include_free: true only if free giveaways are genuinely wanted "
+            "(bulk lots, spares, repair projects). Default false -- for most "
+            "hunts they are noise.\n"
+            "- Term counts: the terms you describe become a stable pool that is "
+            "sampled from on every run, and terms that stop finding relevant "
+            "listings are dropped automatically. A larger pool therefore costs "
+            "nothing and widens coverage, so be generous -- 80-120 of each is "
+            "reasonable for a broad category.\n"
+            "Always return valid JSON and nothing else."
+        ),
+        "user_prompt_template": (
+            "The user wants to hunt for deals. Their request:\n\n"
+            "{{ request }}\n\n"
+            "Produce the full search item configuration as a JSON object, no "
+            "markdown:\n"
+            "{\n"
+            '  "name": "<short name for this hunt, e.g. \'Bernina sewing machines\'>",\n'
+            '  "platforms": ["tutti", "ricardo", "anibis"],\n'
+            '  "search_terms_specific_prompt": "<guidance for generating precise '
+            'model/brand-level search terms>",\n'
+            '  "search_terms_general_prompt": "<guidance for generating broad '
+            'category-level search terms>",\n'
+            '  "search_terms_specific_count": <int 10-150>,\n'
+            '  "search_terms_general_count": <int 10-150>,\n'
+            '  "min_price": <int CHF or null>,\n'
+            '  "max_price": <int CHF or null>,\n'
+            '  "min_profit": <int CHF or null>,\n'
+            '  "min_value_factor": <float, e.g. 1.8, or null>,\n'
+            '  "include_auctions": <true|false>,\n'
+            '  "include_free": <true|false>,\n'
+            '  "eval_hint": "<a few sentences telling the evaluator how to price '
+            'this category>",\n'
+            '  "knowledge_base": "<long markdown reference document>",\n'
+            '  "custom_filters": ["<yes/no question>", "<yes/no question>"]\n'
+            "}"
+        ),
+        "response_schema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {"type": "string"},
+                "platforms": {"type": "array", "items": {"type": "string"}},
+                "search_terms_specific_prompt": {"type": "string"},
+                "search_terms_general_prompt": {"type": "string"},
+                "search_terms_specific_count": {"type": "integer"},
+                "search_terms_general_count": {"type": "integer"},
+                "min_price": {"type": ["integer", "null"]},
+                "max_price": {"type": ["integer", "null"]},
+                "min_profit": {"type": ["integer", "null"]},
+                "min_value_factor": {"type": ["number", "null"]},
+                "include_auctions": {"type": "boolean"},
+                "include_free": {"type": "boolean"},
+                "eval_hint": {"type": "string"},
+                "knowledge_base": {"type": "string"},
+                "custom_filters": {"type": "array", "items": {"type": "string"}},
+            },
+        },
     },
 ]
 
 
+def get_default_prompt(name: str) -> dict | None:
+    """Look up the shipped defaults for a prompt by name."""
+    for prompt_data in DEFAULT_PROMPTS:
+        if prompt_data["name"] == name:
+            return prompt_data
+    return None
+
+
+def _apply_defaults(prompt: Prompt, prompt_data: dict) -> None:
+    """Copy the shipped default values onto a prompt row."""
+    for key, value in prompt_data.items():
+        if key != "name":
+            setattr(prompt, key, value)
+
+
 def seed_default_prompts() -> None:
-    """Insert or update default prompts."""
+    """Insert missing prompts and refresh untouched ones to the latest defaults.
+
+    Prompts the user has edited in the UI are left alone -- they carry
+    `customized=True`, and blindly restoring defaults over them on every
+    startup would silently throw away their tuning. Use reset_prompt() to
+    deliberately go back to the shipped version.
+    """
     session = get_session()
     try:
         for prompt_data in DEFAULT_PROMPTS:
@@ -113,20 +229,53 @@ def seed_default_prompts() -> None:
             ).scalar_one_or_none()
 
             if existing is None:
-                prompt = Prompt(**prompt_data)
-                session.add(prompt)
+                session.add(Prompt(**prompt_data))
                 logger.info(f"Seeded default prompt: {prompt_data['name']}")
+            elif existing.customized:
+                logger.info(
+                    f"Keeping customized prompt: {prompt_data['name']} "
+                    f"(edited in the UI; defaults not reapplied)"
+                )
             else:
-                # Update existing prompt to latest defaults
-                for key, value in prompt_data.items():
-                    if key != "name":
-                        setattr(existing, key, value)
+                _apply_defaults(existing, prompt_data)
                 logger.info(f"Updated default prompt: {prompt_data['name']}")
 
         session.commit()
     except Exception as e:
         session.rollback()
         logger.error(f"Failed to seed prompts: {e}")
+    finally:
+        session.close()
+
+
+def reset_prompt(prompt_id: int) -> Prompt | None:
+    """Restore a prompt to its shipped defaults and clear the customized flag.
+
+    Returns the updated prompt, or None if it doesn't exist or has no default
+    (i.e. it isn't one of the prompts DealCourier ships).
+    """
+    session = get_session()
+    try:
+        prompt = session.get(Prompt, prompt_id)
+        if prompt is None:
+            return None
+
+        prompt_data = get_default_prompt(prompt.name)
+        if prompt_data is None:
+            return None
+
+        _apply_defaults(prompt, prompt_data)
+        prompt.customized = False
+        prompt.updated_at = utc_now()
+        session.commit()
+        session.refresh(prompt)
+        session.expunge(prompt)
+        logger.info(f"Reset prompt to default: {prompt.name}")
+        return prompt
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Failed to reset prompt {prompt_id}: {e}")
+        return None
     finally:
         session.close()
 

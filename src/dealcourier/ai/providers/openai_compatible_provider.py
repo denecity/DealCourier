@@ -21,6 +21,14 @@ from dealcourier.ai.providers.base import BaseProvider
 logger = logging.getLogger("dealcourier.ai.providers.openai_compatible")
 
 
+# App attribution. OpenRouter reads these two optional headers to label usage in
+# its dashboard and rankings -- without them every request shows up as
+# "unknown", so per-app cost can't be broken out. Other OpenAI-compatible
+# backends ignore unrecognised headers, so sending them unconditionally is safe.
+APP_TITLE = "DealCourier"
+APP_URL = "https://github.com/denecity/DealCourier"
+
+
 class OpenAICompatibleProvider(BaseProvider):
     """Single provider that targets any OpenAI-compatible /chat/completions endpoint."""
 
@@ -37,7 +45,53 @@ class OpenAICompatibleProvider(BaseProvider):
         if not self._base_url:
             logger.warning("No base_url configured -- AI calls will fail until one is set")
 
-    def complete(self, system: str, user_content: str, model: str, max_tokens: int) -> str | None:
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "X-Title": APP_TITLE,
+            "HTTP-Referer": APP_URL,
+        }
+
+    def list_models(self) -> list[str]:
+        """Fetch the model ids this backend offers, via GET /models.
+
+        Every OpenAI-compatible backend exposes this, but it is best-effort --
+        returns an empty list on any failure so the caller can fall back to
+        free-text entry rather than blocking the UI.
+        """
+        if not self._api_key or not self._base_url:
+            return []
+
+        url = f"{self._base_url}/models"
+        try:
+            with httpx.Client(timeout=self._timeout) as client:
+                r = client.get(url, headers=self._headers())
+                r.raise_for_status()
+                data = r.json()
+        except Exception as e:
+            logger.warning(f"Could not list models from {url}: {e}")
+            return []
+
+        entries = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            logger.warning(f"Unexpected /models payload from {url}")
+            return []
+
+        ids = [
+            e["id"] for e in entries
+            if isinstance(e, dict) and isinstance(e.get("id"), str)
+        ]
+        return sorted(set(ids))
+
+    def complete(
+        self,
+        system: str,
+        user_content: str,
+        model: str,
+        max_tokens: int,
+        timeout: int | None = None,
+    ) -> str | None:
         if not self._api_key:
             logger.error("api_key not configured")
             return None
@@ -49,10 +103,7 @@ class OpenAICompatibleProvider(BaseProvider):
             return None
 
         url = f"{self._base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._headers()
         # Ask for JSON output when the prompt clearly expects JSON. Most OpenAI-
         # compatible backends honour response_format={"type":"json_object"}; the
         # ones that don't simply ignore the field, so it's safe to send always.
@@ -69,7 +120,7 @@ class OpenAICompatibleProvider(BaseProvider):
             body["response_format"] = {"type": "json_object"}
 
         try:
-            with httpx.Client(timeout=self._timeout) as client:
+            with httpx.Client(timeout=timeout or self._timeout) as client:
                 r = client.post(url, headers=headers, json=body)
                 r.raise_for_status()
                 data = r.json()
