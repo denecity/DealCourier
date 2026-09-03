@@ -77,6 +77,27 @@ def _run_migrations(engine) -> None:
         # NULL means "use the global webhook", so no default here either.
         ("search_items", "discord_webhook_url",
          "ALTER TABLE search_items ADD COLUMN discord_webhook_url VARCHAR"),
+        # Term scoring moved from config.yaml onto the hunt. NULL throughout,
+        # meaning "use the shipped default", so upgraded databases behave
+        # exactly as before until a slider is actually moved.
+        ("listings", "shortlisted",
+         "ALTER TABLE listings ADD COLUMN shortlisted BOOLEAN DEFAULT 0"),
+        ("listings", "shortlisted_at",
+         "ALTER TABLE listings ADD COLUMN shortlisted_at DATETIME"),
+        ("listings", "dismissed_at",
+         "ALTER TABLE listings ADD COLUMN dismissed_at DATETIME"),
+        ("search_items", "max_distance_km",
+         "ALTER TABLE search_items ADD COLUMN max_distance_km FLOAT"),
+        ("search_items", "term_decay",
+         "ALTER TABLE search_items ADD COLUMN term_decay FLOAT"),
+        ("search_items", "term_min_observations",
+         "ALTER TABLE search_items ADD COLUMN term_min_observations INTEGER"),
+        ("search_items", "term_exploration_share",
+         "ALTER TABLE search_items ADD COLUMN term_exploration_share FLOAT"),
+        ("search_items", "term_tail_min_yield",
+         "ALTER TABLE search_items ADD COLUMN term_tail_min_yield FLOAT"),
+        ("search_items", "term_min_runs_before_trimming",
+         "ALTER TABLE search_items ADD COLUMN term_min_runs_before_trimming INTEGER"),
     ]
 
     dropped_tables = ["log_entries"]

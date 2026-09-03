@@ -36,8 +36,8 @@ def test_budget_shrinks_with_the_delay(cfg):
 
     session = get_session()
     try:
-        tutti = _term_budget(session, 1, "tutti", pool_size=200, cfg=cfg)
-        ricardo = _term_budget(session, 1, "ricardo", pool_size=200, cfg=cfg)
+        tutti = _term_budget(session, 1, "tutti", 200, share=1.0, cfg=cfg)
+        ricardo = _term_budget(session, 1, "ricardo", 200, share=1.0, cfg=cfg)
     finally:
         session.close()
 
@@ -45,6 +45,31 @@ def test_budget_shrinks_with_the_delay(cfg):
     assert tutti == 200
     # 1200s / (30 + 2 fallback) = 37.
     assert ricardo == 37
+
+
+def test_the_budget_is_split_between_hunts(cfg):
+    """A marketplace's budget is global and shared. Adding a hunt has to
+    shorten everyone's term list, not lengthen the cycle -- ricardo at 30s a
+    query cannot afford a second full pass and still fit the interval."""
+    from dealcourier.scheduler.runner import _term_budget
+
+    cfg.platform_time_budget_minutes = 20.0
+    cfg.ricardo_delay_seconds = 30.0
+
+    session = get_session()
+    try:
+        alone = _term_budget(session, 1, "ricardo", 200, share=1.0, cfg=cfg)
+        of_two = _term_budget(session, 1, "ricardo", 200, share=0.5, cfg=cfg)
+        of_four = _term_budget(session, 1, "ricardo", 200, share=0.25, cfg=cfg)
+    finally:
+        session.close()
+
+    assert alone == 37
+    assert of_two == 18
+    assert of_four == 9
+    # The point: total queries stay bounded however many hunts there are.
+    assert of_two * 2 <= alone + 1
+    assert of_four * 4 <= alone + 1
 
 
 def test_budget_uses_measured_request_time(cfg, search_item):
@@ -63,22 +88,7 @@ def test_budget_uses_measured_request_time(cfg, search_item):
             commits=0, relevant=0, evaluated=0, query_seconds=10.0)
         session.commit()
         # 600s / 10s per query = 60, not 600/2 = 300.
-        assert _term_budget(session, search_item, "tutti", 500, cfg) == 60
-    finally:
-        session.close()
-
-
-def test_hard_cap_still_wins(cfg):
-    """*_max_terms is an explicit user ceiling; the budget may only lower it."""
-    from dealcourier.scheduler.runner import _term_budget
-
-    cfg.platform_time_budget_minutes = 20.0
-    cfg.tutti_delay_seconds = 0.0
-    cfg.tutti_max_terms = 5
-
-    session = get_session()
-    try:
-        assert _term_budget(session, 1, "tutti", pool_size=200, cfg=cfg) == 5
+        assert _term_budget(session, search_item, "tutti", 500, 1.0, cfg) == 60
     finally:
         session.close()
 
@@ -87,13 +97,33 @@ def test_zero_budget_means_the_whole_pool(cfg):
     from dealcourier.scheduler.runner import _term_budget
 
     cfg.platform_time_budget_minutes = 0.0
-    cfg.tutti_max_terms = 0
 
     session = get_session()
     try:
-        assert _term_budget(session, 1, "tutti", pool_size=200, cfg=cfg) == 200
+        assert _term_budget(session, 1, "tutti", 200, 1.0, cfg) == 200
     finally:
         session.close()
+
+
+def test_terms_are_interleaved_across_hunts(cfg):
+    """Round-robin, not hunt-by-hunt. Same total time either way, but the
+    second hunt's first alert arrives in minute 1 rather than after the first
+    hunt's entire ricardo list -- twenty minutes later."""
+    from dealcourier.scheduler.runner import _interleave
+
+    ordered = _interleave([(1, ["a1", "a2", "a3"]), (2, ["b1", "b2"])])
+    assert ordered == [
+        (1, "a1"), (2, "b1"),
+        (1, "a2"), (2, "b2"),
+        (1, "a3"),
+    ]
+
+
+def test_interleaving_handles_an_empty_assignment(cfg):
+    from dealcourier.scheduler.runner import _interleave
+
+    assert _interleave([]) == []
+    assert _interleave([(1, []), (2, ["x"])]) == [(2, "x")]
 
 
 # ─── per-term queueing and observation recording ──────────────────────────
@@ -369,3 +399,138 @@ def test_one_failing_platform_does_not_sink_the_others(cycle):
     finally:
         session.close()
     assert [l.platform for l in listings] == ["tutti"]
+
+
+# ─── Several hunts, one worker per marketplace ────────────────────────────
+
+def two_hunts(session, platforms=("tutti", "ricardo")):
+    from dealcourier.db.models import SearchItem
+    from dealcourier.timeutil import utc_now
+
+    ids = []
+    for name in ("Hunt A", "Hunt B"):
+        item = SearchItem(name=name, enabled=True, platforms=list(platforms),
+                          created_at=utc_now(), updated_at=utc_now())
+        session.add(item)
+        session.flush()
+        ids.append(item.id)
+    session.commit()
+    return ids
+
+
+@pytest.fixture()
+def multi_cycle(db):
+    """Run a cycle with two hunts and a stubbed scraper."""
+
+    def _run(pools, per_term, search_fn=None, parallel=True):
+        import dealcourier.scheduler.runner as runner
+        from dealcourier.scheduler import eval_queue
+
+        session = get_session()
+        try:
+            ids = two_hunts(session)
+        finally:
+            session.close()
+
+        cfg = get_config()
+        cfg.parallel_platforms = parallel
+        cfg.platform_time_budget_minutes = 0.0
+        cfg.tutti_delay_seconds = 0.0
+        cfg.ricardo_delay_seconds = 0.0
+
+        pool_for = dict(zip(ids, pools))
+        eval_queue.start(2)
+        with patch.dict(runner.SCRAPERS,
+                        fake_scrapers(search_fn or make_search(per_term)), clear=True), \
+             patch("dealcourier.scheduler.runner.get_term_pool",
+                   lambda si: list(pool_for[si.id])), \
+             patch("dealcourier.ai.evaluator.evaluate_listing_single",
+                   relevance_eval(set())), \
+             patch("dealcourier.notifications.discord.send_listing_notification",
+                   lambda listing: True):
+            runner.run_scrape_cycle()
+        return ids
+
+    return _run
+
+
+def test_each_marketplace_is_visited_once_for_all_hunts(multi_cycle):
+    """The whole point. Looping hunts one at a time meant three hunts cost
+    three separate ~20-minute ricardo passes; one worker keeps a cycle bounded
+    however many hunts exist."""
+    instances = []
+
+    def counting_search(self, term):
+        instances.append(id(self))
+        return []
+
+    multi_cycle(pools=[["a1", "a2"], ["b1", "b2"]], per_term={},
+                search_fn=counting_search)
+
+    # One scraper object per marketplace, not one per (marketplace, hunt).
+    assert len(set(instances)) == 2, f"{len(set(instances))} scraper instances"
+
+
+def test_every_hunt_gets_its_own_run_row(multi_cycle):
+    """Runs stay per hunt and span the cycle, so the Engine table's Hunt
+    column and all per-hunt analytics keep working."""
+    from dealcourier.db.models import ScrapeRun
+
+    ids = multi_cycle(pools=[["a"], ["b"]], per_term={"a": 2, "b": 3})
+
+    session = get_session()
+    try:
+        runs = session.execute(select(ScrapeRun)).scalars().all()
+        by_hunt = {r.search_item_id: r for r in runs}
+    finally:
+        session.close()
+
+    assert sorted(by_hunt) == sorted(ids)
+    assert all(r.status == "completed" for r in runs)
+    # Each hunt is credited only with what its own terms found, summed over the
+    # marketplaces it runs on: 2 listings x 2 marketplaces, and 3 x 2.
+    assert by_hunt[ids[0]].listings_new == 4
+    assert by_hunt[ids[1]].listings_new == 6
+
+
+def test_a_listing_belongs_to_the_hunt_whose_term_found_it(multi_cycle):
+    """Deliberate: the `seen` set is shared across hunts, so the first term to
+    surface a listing owns it and no other hunt sees it. Accepted because
+    evaluation is per hunt -- a shared listing would have no single verdict."""
+    ids = multi_cycle(pools=[["shared"], ["shared"]], per_term={"shared": 4})
+
+    session = get_session()
+    try:
+        listings = session.execute(select(Listing)).scalars().all()
+    finally:
+        session.close()
+
+    owners = {l.search_item_id for l in listings}
+    # 4 listings per marketplace x 2 marketplaces, stored once each...
+    assert len(listings) == 8
+    # ...and all owned by whichever hunt's copy of the term ran first.
+    assert len(owners) == 1 and owners <= set(ids)
+
+
+def test_per_hunt_platform_rows_are_recorded(multi_cycle):
+    from dealcourier.db.models import ScrapeRunPlatform
+
+    ids = multi_cycle(pools=[["a"], ["b"]], per_term={"a": 1, "b": 5})
+
+    session = get_session()
+    try:
+        rows = session.execute(select(ScrapeRunPlatform)).scalars().all()
+        runs = {r.id: r for r in session.execute(
+            select(__import__("dealcourier.db.models", fromlist=["ScrapeRun"]).ScrapeRun)
+        ).scalars()}
+    finally:
+        session.close()
+
+    # One row per (hunt, marketplace).
+    assert len(rows) == 4
+    per_hunt = {}
+    for row in rows:
+        per_hunt.setdefault(runs[row.scrape_run_id].search_item_id, 0)
+        per_hunt[runs[row.scrape_run_id].search_item_id] += row.listings_new
+    assert per_hunt[ids[0]] == 2      # 1 listing x 2 marketplaces
+    assert per_hunt[ids[1]] == 10     # 5 listings x 2 marketplaces

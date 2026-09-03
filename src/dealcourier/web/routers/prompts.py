@@ -49,9 +49,17 @@ def list_available_models():
     except Exception:
         available = []
 
+    # The configured models are always listed, even when the provider call
+    # fails -- otherwise the dropdown could not show the active selection, and
+    # saving would silently switch the model out from under you.
+    known = {m["id"] for m in available}
+    for model_id in configured:
+        if model_id not in known:
+            available.append({"id": model_id, "prompt": None, "completion": None})
+
     return {
-        "models": sorted(set(available) | set(configured)),
-        "from_provider": bool(available),
+        "models": sorted(available, key=lambda m: m["id"]),
+        "from_provider": bool(known),
     }
 
 

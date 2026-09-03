@@ -370,21 +370,34 @@ def test_a_term_with_a_long_record_of_nothing_is_still_trimmed():
     assert len(chosen) < len(pool)
 
 
-def test_tuning_comes_from_config(db):
-    """The values were hardcoded, and the shipped defaults turned out to be
-    wrong for this workload — they have to be reachable without a code edit."""
-    from dealcourier.config import get_config
+def test_tuning_comes_from_the_hunt(db):
+    """Per hunt, not global: a cutoff that keeps a narrow hunt's pool alive
+    will strip a broad one. The shipped defaults were wrong for a real
+    workload, so these have to be reachable without a code edit."""
+    hunt = SearchItem(
+        name="x", term_decay=0.5, term_min_observations=9,
+        term_exploration_share=0.4, term_tail_min_yield=0.75,
+        term_min_runs_before_trimming=11)
 
-    cfg = get_config()
-    cfg.term_decay = 0.5
-    cfg.term_min_observations = 9
-    cfg.term_exploration_share = 0.4
-    cfg.term_tail_min_yield = 0.75
-    cfg.term_min_runs_before_trimming = 11
-
-    tune = term_scoring.tuning()
+    tune = term_scoring.tuning(hunt)
     assert (tune.decay, tune.min_observations, tune.exploration_share,
             tune.tail_min_yield, tune.min_runs_before_trimming) == (0.5, 9, 0.4, 0.75, 11)
+
+
+def test_unset_tuning_fields_inherit_the_defaults(db):
+    """NULL means "inherited", so a slider nobody touched behaves as shipped
+    and an upgraded database changes nothing."""
+    defaults = term_scoring.Tuning()
+    partly_set = SearchItem(name="x", term_tail_min_yield=0.5)
+
+    tune = term_scoring.tuning(partly_set)
+    assert tune.tail_min_yield == 0.5
+    assert tune.decay == defaults.decay
+    assert tune.min_observations == defaults.min_observations
+    assert tune.min_runs_before_trimming == defaults.min_runs_before_trimming
+
+    # No hunt at all (a bare call) is all defaults.
+    assert term_scoring.tuning() == defaults
 
 
 def test_a_higher_min_observations_keeps_terms_in_the_guaranteed_pool(db):

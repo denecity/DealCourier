@@ -1,119 +1,86 @@
-/* Colour themes. Every colour in the page resolves to one of the
-   variables defined here, so a theme is just an override block.
-   Theme ids must stay in sync with VALID_THEMES in config.py and
-   the THEMES array in static/js/theme.js. */
+/* Design tokens. Two themes: Ink (dark, default) and Paper (warm parchment).
+ *
+ * Every colour in the app comes from here. Component CSS must never hardcode a
+ * hex value -- that discipline is what makes the second theme cost nothing.
+ *
+ * The `-rgb` triplets exist so translucent fills can be written as
+ * rgba(var(--mint-rgb), 0.13). Selected chips and tinted callouts use that
+ * constantly, and it is the only way to tint against an unknown surface.
+ *
+ * Theme ids must stay in sync with VALID_THEMES in config.py.
+ */
 
-/* ─── THEMES ──────────────────────────────────────────────
-   Every colour in the page resolves to one of these twelve
-   variables, so a theme is just an override block. --accent-fg is
-   the text colour that sits ON the accent (white breaks on the
-   bright-yellow and pastel themes). Badge tints are derived from
-   the base colours with color-mix, so they follow automatically. */
-:root {
-    --bg: #0f1117;
-    --bg-card: #1a1d27;
-    --bg-hover: #232733;
-    --border: #2a2e3a;
-    --text: #e4e4e7;
-    --text-dim: #8b8d97;
-    --accent: #6366f1;
-    --accent-hover: #818cf8;
-    --accent-fg: #ffffff;
-    --green: #22c55e;
-    --yellow: #eab308;
-    --red: #ef4444;
-    --blue: #3b82f6;
-}
+:root,
+[data-theme="dark"] {
+    /* surfaces, back to front */
+    --bg: #0e0d14;        /* app background */
+    --rail: #131220;      /* left rail, action bars */
+    --sunk: #12111c;      /* deal queue column, log column */
+    --card: #191826;      /* panels, cards, table rows on hover */
+    --well: #1e1c2b;      /* inside a card: chart tracks, image placeholders */
 
-/* Daylight — plain light mode */
-[data-theme="daylight"] {
-    --bg: #f6f7fb; --bg-card: #ffffff; --bg-hover: #eef0f6;
-    --border: #d9dde7; --text: #191c26; --text-dim: #646a7c;
-    --accent: #4f46e5; --accent-hover: #6366f1; --accent-fg: #ffffff;
-    --green: #15803d; --yellow: #a16207; --red: #dc2626; --blue: #2563eb;
-}
+    /* lines, faint to strong */
+    --line-row: #1f1e2c;  /* row separators inside lists */
+    --line: #262437;      /* card borders, section rules */
+    --line-2: #26243a;    /* rules inside a card */
+    --edge: #302e44;      /* input borders */
+    --edge-2: #3b3852;    /* button borders */
+    --faint: #514e6b;     /* disabled marks, log timestamps */
 
-/* Vaporwave — trippy neon purple */
-[data-theme="vaporwave"] {
-    --bg: #1a0033; --bg-card: #2b0a4d; --bg-hover: #3d1566;
-    --border: #7b2fbe; --text: #f5e9ff; --text-dim: #bd93dd;
-    --accent: #ff2e97; --accent-hover: #ff6bb5; --accent-fg: #ffffff;
-    --green: #00ffc8; --yellow: #ffe600; --red: #ff3d6e; --blue: #00e5ff;
-}
-[data-theme="vaporwave"] body {
-    background: linear-gradient(135deg, #1a0033, #2b0a4d, #4a0e6b, #23074d, #1a0033);
-    background-size: 400% 400%;
-    animation: vw-drift 22s ease-in-out infinite;
-}
-@keyframes vw-drift {
-    0%, 100% { background-position: 0% 50%; }
-    50%      { background-position: 100% 50%; }
-}
-[data-theme="vaporwave"] header h1 {
-    text-shadow: 0 0 12px var(--accent), 0 0 28px rgba(0,229,255,.5);
+    /* text, dim to bright */
+    --dim: #8b87a4;       /* meta, hints */
+    --ter: #9d99b6;       /* uppercase eyebrow labels */
+    --sec: #b8b4cc;       /* secondary body */
+    --sec-2: #c4c0d6;
+    --body: #cec9de;      /* prose */
+    --prose: #e2dcee;
+    --ink: #f4f0f8;       /* primary text, numbers */
+    --ink-rgb: 244, 240, 248;
+    --on-ink: #131220;    /* text ON a filled accent button */
+
+    /* accents -- semantics below */
+    --mint: #5eead4;   --mint-rgb: 94, 234, 212;
+    --peri: #a5b4fc;   --peri-rgb: 165, 180, 252;
+    --lilac: #e2b8f5;  --lilac-rgb: 226, 184, 245;
+    --peach: #f9c46b;  --peach-rgb: 249, 196, 107;
+    --rose: #f4718a;   --rose-rgb: 244, 113, 138;
 }
 
-/* Cotton Candy — soft, round and unapologetically cute */
-/* Backgrounds stay pastel; foregrounds are deepened so text and badges
-   are actually readable on white (the pretty pastel versions measured
-   2.4-2.8:1, well under the 3:1 floor). */
-[data-theme="cottoncandy"] {
-    --bg: #fff0f6; --bg-card: #ffffff; --bg-hover: #ffe3ef;
-    --border: #ffc2dd; --text: #5c2a47; --text-dim: #96517a;
-    --accent: #d6246e; --accent-hover: #ff4d9d; --accent-fg: #ffffff;
-    --green: #12796a; --yellow: #8a6100; --red: #c62a4f; --blue: #2f6fd0;
-}
-[data-theme="cottoncandy"] .card,
-[data-theme="cottoncandy"] .btn,
-[data-theme="cottoncandy"] .modal { border-radius: 18px; }
-[data-theme="cottoncandy"] .card { box-shadow: 0 2px 10px rgba(255,105,180,.12); }
-
-/* Matrix — phosphor terminal, scanlines and all */
-[data-theme="matrix"] {
-    --bg: #000600; --bg-card: #04140a; --bg-hover: #0a2413;
-    --border: #10521f; --text: #39ff14; --text-dim: #1e9b2c;
-    --accent: #39ff14; --accent-hover: #7dff5c; --accent-fg: #001a00;
-    --green: #39ff14; --yellow: #c8ff00; --red: #ff4d4d; --blue: #00ffcc;
-}
-[data-theme="matrix"] body {
-    font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
-}
-[data-theme="matrix"] body::after {
-    content: '';
-    position: fixed; inset: 0; pointer-events: none; z-index: 1;
-    background: repeating-linear-gradient(
-        0deg, rgba(57,255,20,.055) 0 1px, transparent 1px 3px);
+[data-theme="light"] {
+    --bg: #f7f4ec; --rail: #f2eee2; --sunk: #f5f2e8; --card: #fffdf6; --well: #ebe5d6;
+    --line-row: #efeade; --line: #e8e2d2; --line-2: #e6e0d0;
+    --edge: #ded6c3; --edge-2: #cbc2aa;
+    --faint: #b0a68d;
+    --dim: #6d6553; --ter: #5c5443; --sec: #4b4435; --sec-2: #40392c;
+    --body: #383226; --prose: #2e281f; --ink: #201c14; --ink-rgb: 32, 28, 20;
+    --on-ink: #fbf9f2;
+    --mint: #0d6f60;  --mint-rgb: 13, 111, 96;
+    --peri: #3f4faa;  --peri-rgb: 63, 79, 170;
+    --lilac: #8a3391; --lilac-rgb: 138, 51, 145;
+    --peach: #9a5a09; --peach-rgb: 154, 90, 9;
+    --rose: #b02a3f;  --rose-rgb: 176, 42, 63;
 }
 
-/* Sepia — warm paper, easy on the eyes */
-[data-theme="sepia"] {
-    --bg: #f4ecd8; --bg-card: #fbf6e9; --bg-hover: #ece0c6;
-    --border: #d6c49c; --text: #3b2f1e; --text-dim: #79674c;
-    --accent: #a0522d; --accent-hover: #c26b3d; --accent-fg: #fff7e8;
-    --green: #52741f; --yellow: #9a6b06; --red: #a33227; --blue: #43648f;
-}
+/* ─── Accent semantics ─────────────────────────────────────────────────────
+ * Enforced, not decorative. A colour means one thing everywhere:
+ *
+ *   --mint    success / passed / cleared / primary action
+ *   --peri    neutral data series, informational
+ *   --lilac   secondary data series, AI-generative actions
+ *   --peach   in progress / warning / near miss
+ *   --rose    failure / destructive / deadline
+ *
+ * Marketplace identity colours are load-bearing and used wherever a
+ * marketplace appears. A fourth marketplace needs its own hue.
+ */
+.m-tutti   { color: var(--mint); }
+.m-ricardo { color: var(--peri); }
+.m-anibis  { color: var(--lilac); }
 
-/* Cyberpunk — neon noir, electric yellow on near-black */
-[data-theme="cyberpunk"] {
-    --bg: #08070d; --bg-card: #12101c; --bg-hover: #1d1930;
-    --border: #372f5c; --text: #eae7ff; --text-dim: #8f86c4;
-    --accent: #fcee0a; --accent-hover: #fff85c; --accent-fg: #0b0a00;
-    --green: #00ff9f; --yellow: #fcee0a; --red: #ff003c; --blue: #00b8ff;
-}
-[data-theme="cyberpunk"] header {
-    border-bottom-color: var(--accent);
-    box-shadow: 0 0 18px rgba(252,238,10,.15);
-}
+.pill.m-tutti   { border-color: var(--mint);  background: rgba(var(--mint-rgb), .13); }
+.pill.m-ricardo { border-color: var(--peri);  background: rgba(var(--peri-rgb), .13); }
+.pill.m-anibis  { border-color: var(--lilac); background: rgba(var(--lilac-rgb), .13); }
 
-/* Abyss — deep ocean teal */
-[data-theme="abyss"] {
-    --bg: #04141c; --bg-card: #082430; --bg-hover: #0d3444;
-    --border: #12506a; --text: #d9f4ff; --text-dim: #6fa8bd;
-    --accent: #00c2d1; --accent-hover: #3ee0ec; --accent-fg: #00252b;
-    --green: #2ee6a8; --yellow: #ffd166; --red: #ff6b6b; --blue: #4cc9f0;
-}
-
-/* Smooth the swap without animating every property on the page */
-body, header, .card, .modal, .btn, .log-container {
-    transition: background-color .25s ease, color .25s ease, border-color .25s ease;
-}
+/* The page surround follows the theme too, or a short screen shows the browser
+   default below the app. */
+body { background: var(--bg); }

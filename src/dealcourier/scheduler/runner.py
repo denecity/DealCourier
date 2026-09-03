@@ -229,7 +229,15 @@ def trigger_scrape_now() -> None:
 
 
 def run_scrape_cycle() -> None:
-    """Execute one full scrape -> evaluate -> filter -> notify cycle."""
+    """Execute one full scrape -> evaluate -> filter -> notify cycle.
+
+    Every enabled hunt is scraped in the same cycle, but each marketplace is
+    visited by exactly ONE worker shared across all of them. That is the whole
+    point: ricardo's 30s inter-request delay is per marketplace, so looping
+    hunts one at a time meant three hunts cost three separate ~20-minute
+    ricardo passes. One worker keeps a cycle bounded no matter how many hunts
+    exist -- it has to fit inside the scrape interval.
+    """
     cfg = get_config()
     logger.info("=== Starting scrape cycle ===")
 
@@ -243,58 +251,75 @@ def run_scrape_cycle() -> None:
             logger.info("No enabled search items. Skipping cycle.")
             return
 
-        cycle_new = cycle_evaluated = cycle_passed = cycle_sent = 0
+        enabled_shops = app_settings.get_enabled_shops()
+        plans: list[HuntPlan] = []
 
-        # Each search item gets its own ScrapeRun covering the whole
-        # scrape -> evaluate -> notify pipeline, so the run row can record what
-        # actually happened to *its* listings. Evaluating one combined batch
-        # after the loop would leave every run's counters at zero, since there
-        # would be no run to attribute the results to.
-        for search_item in search_items:
-            run = ScrapeRun(
-                search_item_id=search_item.id,
-                started_at=utc_now(),
-            )
+        # Everything touching the ORM happens here, on this thread. The
+        # marketplace workers get plain data only.
+        for item in search_items:
+            platforms = [p for p in (item.platforms or ["tutti"]) if p in enabled_shops]
+            if not platforms:
+                logger.info(f"All marketplaces disabled for '{item.name}', skipping")
+                continue
+
+            run = ScrapeRun(search_item_id=item.id, started_at=utc_now())
             session.add(run)
             session.commit()
-            progress.start_run(search_item.name)
 
+            plans.append(HuntPlan(
+                item_id=item.id,
+                name=item.name,
+                run_id=run.id,
+                platforms=platforms,
+                # Generated only if this hunt has no pool yet.
+                pool=get_term_pool(item),
+                tuning=term_scoring.tuning(item),
+            ))
+
+        if not plans:
+            logger.info("Nothing to scrape this cycle.")
+            return
+
+        progress.start_cycle([p.name for p in plans])
+        try:
+            results = _scrape_all(session, plans, cfg)
+        finally:
+            progress.finish_cycle()
+
+        # One drain for the whole cycle. The workers queued listings as they
+        # went, so most of this has already happened in parallel with scraping.
+        if any(r.new_ids for hunt in results.values() for r in hunt):
+            logger.info(f"Scraping done; draining {eval_queue.pending()} evaluation(s)")
+            eval_queue.wait_idle()
+
+        cycle_new = cycle_evaluated = cycle_passed = cycle_sent = 0
+        for plan in plans:
+            hunt_results = results.get(plan.item_id, [])
+            run = session.get(ScrapeRun, plan.run_id)
+            new_ids = [i for r in hunt_results for i in r.new_ids]
             try:
-                # _scrape_search_item submits each platform's listings to the
-                # evaluation queue as soon as they're inserted, so the AI works
-                # through platform A while platform B is still being scraped.
-                new_ids, platform_results = _scrape_search_item(
-                    session, search_item, run
-                )
-                session.commit()
+                run.listings_found = sum(r.found for r in hunt_results)
+                run.listings_new = len(new_ids)
 
                 if new_ids:
-                    remaining = eval_queue.pending()
-                    logger.info(
-                        f"Scraping done for '{search_item.name}'; waiting on "
-                        f"{remaining} queued evaluation(s)"
-                    )
-                    eval_queue.wait_idle()
                     run.listings_evaluated = _count_evaluated(session, new_ids)
                     run.listings_passed = _count_passed(session, new_ids)
-                    # Workers already notify the moment a listing passes. This
-                    # is a backstop for anything that slipped through (a worker
-                    # dying between evaluating and notifying) and is normally a
-                    # no-op, since send_notifications_for_passed skips listings
-                    # already marked notified. Safe to run: wait_idle() has
-                    # returned, so no worker can be racing it.
+                    # Workers already notify the instant a listing passes; this
+                    # is a backstop for anything that slipped through and is
+                    # normally a no-op.
                     late = send_notifications_for_passed(new_ids)
                     if late:
                         logger.warning(f"{late} notification(s) sent late by the backstop")
                     run.notifications_sent = _count_notified(session, new_ids)
 
-                # After wait_idle(), so is_relevant is populated. Every queried
-                # term is scored, including the ones that came back empty.
-                _record_term_observations(session, search_item.id, platform_results)
-                _record_platform_stats(session, run, platform_results)
+                _record_term_observations(session, plan.item_id, hunt_results)
+                _record_platform_stats(session, run, hunt_results)
 
                 run.finished_at = utc_now()
                 run.status = "completed"
+                errors = [r.error for r in hunt_results if r.error]
+                if errors:
+                    run.error_message = "; ".join(errors)[:500]
                 session.commit()
 
                 cycle_new += len(new_ids)
@@ -302,16 +327,13 @@ def run_scrape_cycle() -> None:
                 cycle_passed += run.listings_passed
                 cycle_sent += run.notifications_sent
             except Exception as e:
+                session.rollback()
+                run = session.get(ScrapeRun, plan.run_id)
                 run.finished_at = utc_now()
                 run.status = "failed"
-                run.error_message = str(e)
+                run.error_message = str(e)[:500]
                 session.commit()
-                logger.error(f"Scrape failed for '{search_item.name}': {e}")
-            finally:
-                # Cleared per item, not per cycle: with several hunts the next
-                # one starts immediately, and leaving the previous item's
-                # progress up would misreport which one is running.
-                progress.finish_run()
+                logger.error(f"Post-processing failed for '{plan.name}': {e}")
 
         if cycle_new:
             logger.info(
@@ -324,6 +346,7 @@ def run_scrape_cycle() -> None:
     except Exception as e:
         logger.error(f"Scrape cycle failed: {e}")
     finally:
+        progress.finish_cycle()
         session.close()
 
     logger.info("=== Scrape cycle finished ===")
@@ -382,28 +405,47 @@ class PlatformResult:
     error: str | None = None
 
 
+@dataclass
+class HuntPlan:
+    """One hunt's participation in a cycle, as plain data.
+
+    Built on the scheduler thread so the marketplace workers never touch an ORM
+    object -- SQLAlchemy instances belong to the session that loaded them.
+    """
+
+    item_id: int
+    name: str
+    run_id: int
+    platforms: list[str]
+    pool: list[str]
+    tuning: term_scoring.Tuning
+
+
 def _term_budget(session, search_item_id: int, platform: str,
-                 pool_size: int, cfg) -> int:
-    """How many terms this platform can query within its time budget.
+                 pool_size: int, share: float, cfg) -> int:
+    """How many terms this hunt may query on this marketplace.
 
     Derived from measured request time plus the configured delay rather than a
     fixed number, so ricardo's 30s delay produces ~40 terms where tutti's 2s
     produces the whole pool, without either being hand-tuned.
+
+    `share` is this hunt's slice of the marketplace's global budget. The budget
+    is global and split evenly, so adding a hunt shortens everyone's list rather
+    than lengthening the cycle -- wall-clock has to stay inside the interval.
+
+    There is no separate term cap any more: the time budget is the single
+    answer to "how many terms does this marketplace get", and a second one was
+    only ever a way for the two to disagree.
     """
-    hard_cap = getattr(cfg, f"{platform}_max_terms", 0) or 0
-    budget_minutes = getattr(cfg, "platform_time_budget_minutes", 0.0) or 0.0
-
+    budget_minutes = (getattr(cfg, "platform_time_budget_minutes", 0.0) or 0.0) * share
     if budget_minutes <= 0:
-        count = pool_size
-    else:
-        delay = getattr(cfg, f"{platform}_delay_seconds", 1.0) or 0.0
-        request = term_scoring.measured_request_seconds(
-            session, search_item_id, platform, fallback=2.0
-        )
-        count = max(1, int((budget_minutes * 60) // (delay + request)))
+        return pool_size
 
-    if hard_cap > 0:
-        count = min(count, hard_cap)
+    delay = getattr(cfg, f"{platform}_delay_seconds", 1.0) or 0.0
+    request = term_scoring.measured_request_seconds(
+        session, search_item_id, platform, fallback=2.0
+    )
+    count = max(1, int((budget_minutes * 60) // (delay + request)))
     return min(count, pool_size)
 
 
@@ -445,55 +487,91 @@ def _store_listings(session, search_item_id: int, raw_listings, seen: set) -> li
     return new_ids
 
 
-def _scrape_platform(
-    search_item_id: int, item_name: str, platform_name: str, pool: list[str], cfg
-) -> PlatformResult:
-    """Scrape one platform end to end. Runs in its own thread and session.
+def _interleave(assignments: list[tuple[int, list[str]]]) -> list[tuple[int, str]]:
+    """Round-robin one term at a time from each hunt.
 
-    Opens its own session on purpose: SQLAlchemy sessions are not thread-safe,
-    so sharing the caller's would corrupt state as soon as two platforms are
-    scraped concurrently.
+    Same total wall-clock as running hunt-by-hunt, but the second hunt's first
+    alert arrives in minute 1 rather than after the first hunt's entire list.
+    On ricardo that is the difference between a minute and twenty.
     """
-    result = PlatformResult(platform=platform_name, terms_available=len(pool))
-    scraper_cls = SCRAPERS.get(platform_name)
+    ordered: list[tuple[int, str]] = []
+    longest = max((len(terms) for _, terms in assignments), default=0)
+    for index in range(longest):
+        for hunt_id, terms in assignments:
+            if index < len(terms):
+                ordered.append((hunt_id, terms[index]))
+    return ordered
+
+
+def _scrape_marketplace(
+    platform: str, plans: list[HuntPlan], cfg
+) -> dict[int, PlatformResult]:
+    """Query one marketplace on behalf of every hunt that uses it.
+
+    One scraper, one session, one `seen` set, and one delay honoured between
+    ALL queries regardless of which hunt a term belongs to. Concurrency stops
+    at the marketplace boundary -- running a single marketplace's terms in
+    parallel would breach the delay that keeps us from being banned.
+    """
+    results = {
+        p.item_id: PlatformResult(platform=platform, terms_available=len(p.pool))
+        for p in plans
+    }
+    scraper_cls = SCRAPERS.get(platform)
     if scraper_cls is None:
-        logger.warning(f"Unknown platform: {platform_name}")
-        result.error = "Unknown platform"
-        return result
+        logger.warning(f"Unknown platform: {platform}")
+        for result in results.values():
+            result.error = "Unknown platform"
+        return results
 
     started = time.monotonic()
     session = get_session()
     try:
-        stats = term_scoring.get_stats(session, search_item_id, platform_name)
-        budget = _term_budget(session, search_item_id, platform_name, len(pool), cfg)
-        terms = term_scoring.select_terms(pool, stats, budget,
-                                          tune=term_scoring.tuning())
-        result.terms_queried = len(terms)
-        progress.start_platform(platform_name, len(terms))
+        share = 1.0 / len(plans)
+        assignments: list[tuple[int, list[str]]] = []
+        for plan in plans:
+            stats = term_scoring.get_stats(session, plan.item_id, platform)
+            budget = _term_budget(session, plan.item_id, platform,
+                                  len(plan.pool), share, cfg)
+            terms = term_scoring.select_terms(plan.pool, stats, budget,
+                                              tune=plan.tuning)
+            assignments.append((plan.item_id, terms))
+            results[plan.item_id].terms_queried = len(terms)
 
-        logger.info(
-            f"Scraping {platform_name} for '{item_name}' with {len(terms)}/"
-            f"{len(pool)} terms"
+        ordered = _interleave(assignments)
+        if not ordered:
+            return results
+
+        summary = ", ".join(
+            f"{plan.name} {len(terms)}"
+            for plan, (_, terms) in zip(plans, assignments)
         )
+        logger.info(
+            f"Scraping {platform}: {len(ordered)} terms across "
+            f"{len(plans)} hunt(s) - {summary}"
+        )
+        progress.start_platform(platform, len(ordered))
 
         # One query for every platform_id we already have, instead of a SELECT
-        # per scraped listing (~500 round-trips per platform per cycle).
+        # per scraped listing. Shared across hunts, which is what makes "the
+        # first term to find a listing owns it" true rather than accidental.
         seen = set(
             session.execute(
-                select(Listing.platform_id).where(Listing.platform == platform_name)
+                select(Listing.platform_id).where(Listing.platform == platform)
             ).scalars().all()
         )
 
+        # search_multiple walks the term list in order, so the nth on_term call
+        # corresponds to ordered[n] and tells us which hunt the listing is for.
+        position = {"n": 0}
+
         def on_term(term, listings, seconds):
-            """Store and queue this term's results before the next query runs.
+            index = position["n"]
+            position["n"] += 1
+            hunt_id = ordered[index][0] if index < len(ordered) else plans[0].item_id
 
-            Waiting for the whole platform meant a listing found by ricardo's
-            first term sat unevaluated for the following 30 minutes.
-
-            Returns how many were new to the database, which is what the
-            scraper logs -- it has no way to work that out for itself.
-            """
-            ids = _store_listings(session, search_item_id, listings, seen)
+            ids = _store_listings(session, hunt_id, listings, seen)
+            result = results[hunt_id]
             result.found += len(listings)
             result.new_ids.extend(ids)
             result.term_records.append(
@@ -501,77 +579,56 @@ def _scrape_platform(
             )
             if ids:
                 eval_queue.submit(ids)
-            progress.advance(platform_name, len(listings), len(ids))
+            progress.advance(platform, len(listings), len(ids))
             return len(ids)
 
         scraper = scraper_cls(timeout=cfg.request_timeout_seconds)
-        scraper.search_multiple(terms, on_term=on_term)
+        scraper.search_multiple([term for _, term in ordered], on_term=on_term)
     except Exception as e:
-        logger.error(f"Scraping {platform_name} for '{item_name}' failed: {e}")
-        result.error = str(e)[:500]
+        logger.error(f"Scraping {platform} failed: {e}")
+        for result in results.values():
+            result.error = str(e)[:500]
     finally:
-        result.seconds = round(time.monotonic() - started, 1)
-        progress.finish_platform(platform_name)
+        elapsed = round(time.monotonic() - started, 1)
+        for result in results.values():
+            result.seconds = elapsed
+        progress.finish_platform(platform)
         session.close()
 
-    return result
+    return results
 
 
-def _scrape_search_item(
-    session, search_item: SearchItem, run: ScrapeRun
-) -> tuple[list[int], list[PlatformResult]]:
-    """Scrape all platforms for one search item.
+def _scrape_all(session, plans: list[HuntPlan], cfg) -> dict[int, list[PlatformResult]]:
+    """Run every marketplace, each shared by the hunts that use it."""
+    by_platform: dict[str, list[HuntPlan]] = {}
+    for plan in plans:
+        for platform in plan.platforms:
+            by_platform.setdefault(platform, []).append(plan)
 
-    Returns the new listing IDs and the per-platform records, which the caller
-    folds into the term scores once evaluation has finished.
-    """
-    cfg = get_config()
+    collected: dict[int, list[PlatformResult]] = {p.item_id: [] for p in plans}
 
-    # Use the stable candidate pool, generating it only if this item has none.
-    # Regenerating every cycle made per-term effectiveness scoring impossible
-    # (a decayed average is meaningless if the term may not exist next run) and
-    # spent one AI call per cycle for no benefit.
-    pool = get_term_pool(search_item)
+    def merge(results: dict[int, PlatformResult]) -> None:
+        for item_id, result in results.items():
+            collected[item_id].append(result)
 
-    all_platforms = search_item.platforms or ["tutti"]
-    enabled_shops = app_settings.get_enabled_shops()
-    platforms = [p for p in all_platforms if p in enabled_shops]
-
-    if not platforms:
-        logger.info(f"All platforms disabled for '{search_item.name}', skipping")
-        return [], []
-
-    # Read these once: the ORM object belongs to this thread's session and must
-    # not be touched from the platform threads.
-    item_id, item_name = search_item.id, search_item.name
-
+    platforms = sorted(by_platform)
     if getattr(cfg, "parallel_platforms", True) and len(platforms) > 1:
         with ThreadPoolExecutor(
             max_workers=len(platforms), thread_name_prefix="scrape"
-        ) as pool_exec:
-            results = list(pool_exec.map(
-                lambda p: _scrape_platform(item_id, item_name, p, pool, cfg),
-                platforms,
-            ))
+        ) as pool:
+            for results in pool.map(
+                lambda p: _scrape_marketplace(p, by_platform[p], cfg), platforms
+            ):
+                merge(results)
     else:
-        results = [
-            _scrape_platform(item_id, item_name, p, pool, cfg) for p in platforms
-        ]
+        for platform in platforms:
+            merge(_scrape_marketplace(platform, by_platform[platform], cfg))
 
-    new_ids: list[int] = []
-    for result in results:
-        run.listings_found = (run.listings_found or 0) + result.found
-        new_ids.extend(result.new_ids)
-
-    # Set once, not per platform: new_ids accumulates across platforms, so
-    # adding len(new_ids) inside the loop counted earlier platforms again on
-    # every pass (2 platforms -> 2A+B instead of A+B).
-    run.listings_new = len(new_ids)
-
-    logger.info(
-        f"'{search_item.name}': {run.listings_found} found, {len(new_ids)} new"
-    )
-    return new_ids, results
+    for plan in plans:
+        found = sum(r.found for r in collected[plan.item_id])
+        new = sum(len(r.new_ids) for r in collected[plan.item_id])
+        logger.info(f"'{plan.name}': {found} found, {new} new")
+    return collected
 
 
 def _record_platform_stats(

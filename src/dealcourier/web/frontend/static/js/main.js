@@ -1,49 +1,57 @@
-// Wiring and boot. Must load LAST -- the init calls at the
-// bottom depend on every other script being defined.
+// Boot and the shared poll loop. Must load LAST -- everything below depends on
+// every other module being defined.
 
-// Tab switching
-document.querySelectorAll('.tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach(t => {
-            t.classList.remove('active');
-            t.setAttribute('aria-selected', 'false');
-        });
-        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-        tab.classList.add('active');
-        tab.setAttribute('aria-selected', 'true');
-        document.getElementById('panel-' + tab.dataset.panel).classList.add('active');
+// One poll drives the rail card, the Engine screen and the deal counts, so a
+// running scrape is visible from wherever you happen to be standing.
+const POLL_MS = 4000;
 
-        const panel = tab.dataset.panel;
-        if (panel === 'listings') loadSearchItemFilter().then(() => loadListings(currentPage));
-        else if (panel === 'analytics') loadAnalytics();
-        else if (panel === 'search-config') loadSearchItems();
-        else if (panel === 'prompts') loadPrompts();
-        else if (panel === 'schedule') startSchedulePolling();
-        else if (panel === 'settings') loadSettings();
-        else if (panel === 'products') loadProducts();
-        else if (panel === 'logs') startLogStream();
+async function boot() {
+    // Before the first go('deals'), so the queue is loaded once with the right
+    // filters rather than loaded, reconciled and loaded again.
+    await syncFilters();
+    await refreshRail();
+    // Hunt drafting outlives the page that started it, so pick up anything
+    // still running before the first paint.
+    await pollDraftJobs();
+    await loadRuns();
+    await pollEngine();
+    go('deals');
+    startLogStream();
 
-        // Live polling only while its tab is on screen -- a 30-minute scrape
-        // would otherwise keep fetching status behind every other panel.
-        if (panel !== 'schedule') stopSchedulePolling();
-    });
-});
-// ─── STATS BAR ──────────────────────────────────────
-async function loadStats() {
-    try {
-        const res = await fetch(API + '/api/listings/stats');
-        const s = await res.json();
-        document.getElementById('stats-bar').innerHTML = `
-            Total: <span>${s.total}</span> |
-            Evaluated: <span>${s.evaluated}</span> |
-            Relevant: <span>${s.relevant ?? 0}</span> |
-            Passed: <span>${s.passed}</span> |
-            Notified: <span>${s.notified}</span>
-        `;
-    } catch(e) {}
+    setInterval(pollEngine, POLL_MS);
+    // Runs change far more slowly than status, so they get their own cadence
+    // rather than riding along with a 4-second poll.
+    setInterval(loadRuns, 30000);
 }
-// Init — populate the search-item filter first so the cards can badge their item
-initThemePicker();
-loadSearchItemFilter().then(loadListings);
-loadStats();
-setInterval(loadStats, 30000);
+
+// Reconcile the pre-paint theme guess with config.yaml, which is the real
+// source of truth across browsers.
+async function syncTheme() {
+    try {
+        const data = await (await fetch(API + '/api/theme')).json();
+        if (data.theme) {
+            document.documentElement.dataset.theme = data.theme;
+            localStorage.setItem('dc-theme', data.theme);
+        }
+    } catch (e) { /* keep the cached guess */ }
+}
+
+// Live search on the queue, debounced -- every keystroke is a query.
+let queueSearchTimer = null;
+document.getElementById('deal-search').addEventListener('input', e => {
+    filters.q = e.target.value.trim();
+    saveFilters();
+    clearTimeout(queueSearchTimer);
+    queueSearchTimer = setTimeout(() => loadDeals(false), 250);
+});
+
+document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeModal();
+});
+
+function closeModal() {
+    document.getElementById('backdrop').hidden = true;
+}
+
+syncTheme();
+boot();

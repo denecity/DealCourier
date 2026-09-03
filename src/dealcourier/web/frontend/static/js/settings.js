@@ -1,114 +1,234 @@
-// Settings tab: everything that configures the app rather than schedules it.
+// Settings: global configuration only. One scrolling column, no subtabs —
+// there isn't enough here to justify them.
 //
-// The config form renders itself from /api/settings/schema, so adding a knob
-// means touching CONFIG_GROUPS in the settings router and nothing here. Hand-
-// writing the fields would guarantee the two drift, which is exactly how the
-// search-item generator ended up silently not setting include_auctions.
+// Everything that belongs to a single hunt (thresholds, term scoring, the
+// notify channel) lives on that hunt, not here.
 
-let settingsSchema = null;
+let configSchema = null;
+let modelList = { models: [], from_provider: false };
 
-async function loadSettings() {
-    await Promise.all([
-        loadConfigForm(),
-        loadNotificationSettings(),
-        loadShopSettings(),
-        loadItemWebhooks(),
+// Which config keys are model ids. They get a dropdown of what the provider
+// actually offers with its price, rather than a text box you have to know the
+// exact string for.
+const MODEL_KEYS = ['default_model', 'terms_model', 'search_item_model'];
+
+async function renderSettings() {
+    const el = document.getElementById('settings-root');
+    const [notif, shops, schema, models] = await Promise.all([
+        (await fetch(API + '/api/notifications')).json(),
+        (await fetch(API + '/api/shops')).json(),
+        (await fetch(API + '/api/settings/schema')).json(),
+        (await fetch(API + '/api/models')).json(),
     ]);
-}
+    configSchema = schema;
+    modelList = models;
 
-// ─── CONFIG FORM ──────────────────────────────────────
-
-function configField(f) {
-    const id = 'cfg-' + f.key;
-    const restart = f.restart
-        ? '<span class="pill-note">restart required</span>' : '';
-    let input;
-
-    if (f.type === 'bool') {
-        input = '<button class="toggle' + (f.value ? ' on' : '') + '" id="' + id + '"'
-            + ' role="switch" aria-checked="' + (f.value ? 'true' : 'false') + '"'
-            + ' aria-label="' + esc(f.label) + '" onclick="toggleSwitch(this)"></button>';
-    } else {
-        const step = f.type === 'float' ? ' step="0.1"' : (f.type === 'int' ? ' step="1"' : '');
-        const type = f.type === 'text' ? 'text' : 'number';
-        input = '<input type="' + type + '"' + step + ' id="' + id + '"'
-            + ' value="' + esc(f.value == null ? '' : String(f.value)) + '">';
-    }
-
-    return '<div class="form-group' + (f.type === 'bool' ? ' inline' : '') + '">'
-        + '<label for="' + id + '">' + esc(f.label) + restart + '</label>'
-        + input
-        + (f.hint ? '<div class="field-hint">' + esc(f.hint) + '</div>' : '')
+    el.innerHTML =
+        '<h1 class="screen-title" style="margin-bottom:16px">Settings</h1>'
+        + notificationsCard(notif)
+        + marketplacesCard(shops)
+        + schema.groups.map(configCard).join('')
+        + appearanceCard()
+        + '<div class="row" style="margin-top:16px">'
+        + '<span id="settings-msg" class="muted" role="status" aria-live="polite">'
+        + 'Changes save as you make them.</span>'
         + '</div>';
 }
 
-async function loadConfigForm() {
-    const container = document.getElementById('config-groups');
-    settingsSchema = await (await fetch(API + '/api/settings/schema')).json();
+// ─── Saving ────────────────────────────────────────────────
+// There is no Save button. Every control writes its own field, so what is on
+// screen is what is in config.yaml -- a form that needed a separate Save could
+// be left showing values that were never applied.
 
-    container.innerHTML = settingsSchema.groups.map(g =>
-        '<div class="card settings-card">'
-        + '<h3>' + esc(g.title) + '</h3>'
-        + (g.blurb ? '<p class="section-blurb">' + esc(g.blurb) + '</p>' : '')
-        + '<div class="field-grid">' + g.fields.map(configField).join('') + '</div>'
-        + '</div>').join('');
+let settingsSaveTimers = {};
+
+function settingsStatus(text, bad) {
+    const msg = document.getElementById('settings-msg');
+    if (!msg) return;
+    msg.textContent = text;
+    msg.className = bad ? 'diag bad' : 'muted';
 }
 
-async function saveConfig() {
-    const msg = document.getElementById('config-message');
-    const values = {};
-
-    for (const group of settingsSchema.groups) {
-        for (const f of group.fields) {
-            const el = document.getElementById('cfg-' + f.key);
-            if (!el) continue;
-            if (f.type === 'bool') {
-                values[f.key] = el.classList.contains('on');
-            } else if (f.type === 'int' || f.type === 'float') {
-                if (el.value === '') continue;      // leave unset values alone
-                const n = f.type === 'int' ? parseInt(el.value, 10) : parseFloat(el.value);
-                if (Number.isNaN(n)) {
-                    msg.className = 'msg-error';
-                    msg.textContent = f.label + ' must be a number.';
-                    return;
-                }
-                values[f.key] = n;
-            } else {
-                values[f.key] = el.value.trim();
-            }
+// Typed-into fields debounce; a toggle or a dropdown writes at once. Each key
+// keeps its own timer so editing two fields quickly cannot drop the first.
+function saveConfigValue(key, value, debounceMs) {
+    clearTimeout(settingsSaveTimers[key]);
+    settingsSaveTimers[key] = setTimeout(async () => {
+        settingsStatus('Saving…');
+        try {
+            const res = await (await fetch(API + '/api/settings/config', {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ values: { [key]: value } }),
+            })).json();
+            settingsStatus(res.error ? 'Failed: ' + res.error : 'Saved.', !!res.error);
+        } catch (e) {
+            settingsStatus('Failed: ' + e.message, true);
         }
-    }
-
-    msg.className = 'muted';
-    msg.textContent = 'Saving…';
-    const data = await (await fetch(API + '/api/settings/config', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values })
-    })).json();
-
-    if (data.error) {
-        msg.className = 'msg-error';
-        msg.textContent = data.error;
-        return;
-    }
-    msg.className = 'muted';
-    msg.textContent = 'Saved ' + data.updated.length + ' setting(s) to config.yaml.';
-    loadConfigForm();
+    }, debounceMs || 0);
 }
 
-// ─── SHOPS ──────────────────────────────────────
+// Reads the live value off the control, so one handler serves every type.
+function configChanged(key, type, el) {
+    let value;
+    if (type === 'bool') value = el.classList.contains('on');
+    else if (type === 'int' || type === 'float') {
+        if (el.value === '') return;             // mid-edit, not a value yet
+        value = type === 'int' ? parseInt(el.value, 10) : parseFloat(el.value);
+        if (Number.isNaN(value)) return;
+    } else value = el.value.trim();
 
-async function loadShopSettings() {
-    const data = await (await fetch(API + '/api/shops')).json();
-    const labels = { tutti: 'Tutti.ch', ricardo: 'Ricardo.ch', anibis: 'Anibis.ch' };
-    document.getElementById('shop-toggles').innerHTML =
-        Object.entries(labels).map(([key, label]) =>
-            '<label class="toggle-row">'
-            + '<button class="toggle' + (data[key] ? ' on' : '') + '" role="switch"'
-            + ' aria-checked="' + (data[key] ? 'true' : 'false') + '"'
-            + ' aria-label="' + label + '"'
-            + ' onclick="toggleShop(\'' + key + '\', ' + !data[key] + ')"></button>'
-            + label + '</label>').join('');
+    saveConfigValue(key, value, type === 'bool' || type === 'text' ? 0 : 600);
+}
+
+async function saveNotifications(body, label) {
+    settingsStatus('Saving…');
+    try {
+        const res = await (await fetch(API + '/api/notifications', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        })).json();
+        settingsStatus(res.error ? 'Failed: ' + res.error : label, !!res.error);
+    } catch (e) {
+        settingsStatus('Failed: ' + e.message, true);
+    }
+}
+
+function notificationsToggled(button) {
+    toggleSwitch(button);
+    saveNotifications({ enabled: button.classList.contains('on') }, 'Saved.');
+}
+
+// The webhook saves on blur, never per keystroke: a debounced save would store
+// half-typed URLs, and this field overwrites a working credential.
+function webhookCommitted(input) {
+    const url = input.value.trim();
+    if (!url) return;
+    saveNotifications({ webhook_url: url }, 'Webhook saved.');
+    input.value = '';
+    input.placeholder = '•••••••• (saved — type to replace)';
+}
+
+function notificationsCard(n) {
+    const badge = !n.webhook_configured ? '<span class="pill bad">No webhook</span>'
+        : !n.enabled ? '<span class="pill warn">Disabled</span>'
+        : '<span class="pill good">Active</span>';
+
+    return '<div class="card"><div class="row"><h3>Notifications</h3>'
+        + '<span style="margin-left:auto"></span>' + badge + '</div>'
+        + '<p class="hint" style="margin-bottom:12px">Everything that passes a hunt '
+        + 'is sent. To get fewer alerts, tighten that hunt — there are no extra '
+        + 'gates here. Per-hunt channels live on each hunt.</p>'
+        + '<div class="field"><label for="set-webhook">Default Discord webhook</label>'
+        + '<input type="password" id="set-webhook" autocomplete="off" placeholder="'
+        + (n.webhook_configured ? '•••••••• (saved — type to replace)'
+                                : 'https://discord.com/api/webhooks/…') + '"'
+        + ' onchange="webhookCommitted(this)">'
+        + '<div class="hint">Saved when you leave the field. Stored in config.yaml '
+        + 'and never shown again.</div>'
+        + '</div>'
+        + '<div class="row">'
+        + '<button class="toggle' + (n.enabled ? ' on' : '') + '" id="set-notif-on"'
+        + ' role="switch" aria-checked="' + n.enabled + '" aria-label="Enable notifications"'
+        + ' onclick="notificationsToggled(this)"></button><span>Enabled</span>'
+        + '<button class="btn sm" onclick="sendTest()">Send test</button>'
+        + '<span id="notif-msg" class="muted"></span>'
+        + '</div></div>';
+}
+
+function marketplacesCard(shops) {
+    return '<div class="card"><h3>Marketplaces</h3>'
+        + '<p class="hint" style="margin-bottom:10px">Globally enable or disable '
+        + 'scrapers. A hunt can narrow this further in its own settings.</p>'
+        + Object.keys(shops).map(m =>
+            '<div class="row" style="margin-top:9px">'
+            + '<button class="toggle dense' + (shops[m] ? ' on' : '') + '" role="switch"'
+            + ' aria-checked="' + shops[m] + '" aria-label="' + m + '"'
+            + ' onclick="toggleShop(\'' + m + '\', ' + !shops[m] + ')"></button>'
+            + '<span class="' + (shops[m] ? 'm-' + m : 'muted') + '">' + m + '</span>'
+            + '</div>').join('')
+        + '</div>';
+}
+
+function configCard(group) {
+    return '<div class="card"><h3>' + esc(group.title) + '</h3>'
+        + (group.blurb ? '<p class="hint" style="margin-bottom:12px">'
+            + esc(group.blurb) + '</p>' : '')
+        + '<div class="fields">' + group.fields.map(configField).join('') + '</div></div>';
+}
+
+function priceLabel(m) {
+    // Providers quote per token; per million is the only scale anyone reasons
+    // about. Shown only when the provider actually reports pricing -- most
+    // OpenAI-compatible backends do not.
+    if (m.prompt == null && m.completion == null) return '';
+    const perM = v => v == null ? '?' : '$' + (v * 1e6).toFixed(2);
+    return '  ·  ' + perM(m.prompt) + ' in / ' + perM(m.completion) + ' out per 1M';
+}
+
+function modelField(f) {
+    const id = 'cfg-' + f.key;
+    const options = modelList.models || [];
+    // The configured value always appears, even when the provider's list call
+    // failed -- otherwise saving would silently switch you to another model.
+    const known = options.some(m => m.id === f.value);
+    return '<div class="field"><label for="' + id + '">' + esc(f.label) + '</label>'
+        + '<select id="' + id + '" onchange="configChanged(\'' + f.key + '\', \'text\', this)">'
+        + '<option value=""' + (f.value ? '' : ' selected') + '>— inherit —</option>'
+        + (known ? '' : (f.value
+            ? '<option value="' + esc(f.value) + '" selected>' + esc(f.value)
+              + ' (not in the provider list)</option>' : ''))
+        + options.map(m => '<option value="' + esc(m.id) + '"'
+            + (m.id === f.value ? ' selected' : '') + '>'
+            + esc(m.id + priceLabel(m)) + '</option>').join('')
+        + '</select>'
+        + (f.hint ? '<div class="hint">' + esc(f.hint) + '</div>' : '')
+        + (modelList.from_provider ? '' :
+            '<div class="hint">Could not read the provider\'s model list — '
+            + 'check the API key and base URL.</div>')
+        + '</div>';
+}
+
+function configField(f) {
+    if (MODEL_KEYS.includes(f.key)) return modelField(f);
+    const id = 'cfg-' + f.key;
+    const restart = f.restart
+        ? ' <span class="pill warn">restart required</span>' : '';
+    const handler = 'configChanged(\'' + f.key + '\', \'' + f.type + '\', this)';
+    const input = f.type === 'bool'
+        ? '<button class="toggle' + (f.value ? ' on' : '') + '" id="' + id + '"'
+          + ' role="switch" aria-checked="' + !!f.value + '" aria-label="' + esc(f.label) + '"'
+          + ' onclick="toggleSwitch(this);' + handler + '"></button>'
+        : '<input id="' + id + '" type="' + (f.type === 'text' ? 'text' : 'number') + '"'
+          + (f.type === 'float' ? ' step="0.01"' : f.type === 'int' ? ' step="1"' : '')
+          + ' value="' + esc(f.value == null ? '' : String(f.value)) + '"'
+          // Both: input debounces while you type, change catches the spinner
+          // arrows and a paste that never fires input.
+          + ' oninput="' + handler + '" onchange="' + handler + '">';
+
+    return '<div class="field"><label for="' + id + '">' + esc(f.label) + restart + '</label>'
+        + input + (f.hint ? '<div class="hint">' + esc(f.hint) + '</div>' : '') + '</div>';
+}
+
+function appearanceCard() {
+    const current = document.documentElement.dataset.theme || 'dark';
+    return '<div class="card"><h3>Appearance</h3>'
+        + '<div class="row" style="margin-top:8px">'
+        + [['dark', 'Ink'], ['light', 'Paper']].map(([value, label]) =>
+            '<button class="chip' + (current === value ? ' on' : '') + '"'
+            + ' onclick="setTheme(\'' + value + '\')">' + label + '</button>').join('')
+        + '</div></div>';
+}
+
+// ─── Actions ───────────────────────────────────────────────
+
+async function setTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('dc-theme', theme); } catch (e) {}
+    await fetch(API + '/api/theme', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme }),
+    });
+    renderSettings();
 }
 
 async function toggleShop(platform, enabled) {
@@ -116,157 +236,16 @@ async function toggleShop(platform, enabled) {
     current[platform] = enabled;
     await fetch(API + '/api/shops', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(current)
+        body: JSON.stringify(current),
     });
-    loadShopSettings();
+    renderSettings();
 }
 
-// ─── NOTIFICATIONS ──────────────────────────────────────
-
-async function loadNotificationSettings() {
-    const badge = document.getElementById('notif-status');
-    try {
-        const s = await (await fetch(API + '/api/notifications')).json();
-
-        const toggle = document.getElementById('notif-enabled');
-        toggle.classList.toggle('on', s.enabled);
-        toggle.setAttribute('aria-checked', s.enabled ? 'true' : 'false');
-
-        document.getElementById('notif-min-factor').value = s.min_value_factor || '';
-        document.getElementById('notif-min-profit').value = s.min_profit || '';
-        document.getElementById('notif-max-distance').value = s.max_distance_km || '';
-        // Never populated from the server -- the webhook is write-only.
-        document.getElementById('notif-webhook').value = '';
-        document.getElementById('notif-webhook').placeholder = s.webhook_configured
-            ? '•••••••• (saved — type a new URL to replace)'
-            : 'https://discord.com/api/webhooks/…';
-
-        // One badge that says exactly why nothing is arriving.
-        let cls = 'badge-green', text = 'Active';
-        if (!s.webhook_configured) { cls = 'badge-red'; text = 'No webhook'; }
-        else if (!s.enabled) { cls = 'badge-yellow'; text = 'Disabled'; }
-        else if (s.passed_not_yet_notified) {
-            text = 'Active — ' + s.passed_not_yet_notified + ' passed listing(s) queued';
-        }
-        badge.className = 'badge ' + cls;
-        badge.textContent = text;
-    } catch (e) {
-        badge.className = 'badge badge-red';
-        badge.textContent = 'Unavailable';
-    }
-}
-
-async function saveNotificationSettings() {
-    const msg = document.getElementById('notif-message');
-    const num = id => {
-        const v = document.getElementById(id).value;
-        return v === '' ? 0 : parseFloat(v);
-    };
-    const body = {
-        enabled: document.getElementById('notif-enabled').classList.contains('on'),
-        min_value_factor: num('notif-min-factor'),
-        min_profit: Math.round(num('notif-min-profit')),
-        max_distance_km: num('notif-max-distance'),
-    };
-    // Only send the webhook when the user actually typed one, so saving
-    // other settings can't wipe a stored URL.
-    const webhook = document.getElementById('notif-webhook').value.trim();
-    if (webhook) body.webhook_url = webhook;
-
-    msg.textContent = 'Saving…';
-    try {
-        const data = await (await fetch(API + '/api/notifications', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body)
-        })).json();
-        msg.className = data.error ? 'msg-error' : 'muted';
-        msg.textContent = data.error ? 'Failed: ' + data.error : 'Saved.';
-    } catch (e) {
-        msg.className = 'msg-error';
-        msg.textContent = 'Failed: ' + e;
-    }
-    loadNotificationSettings();
-}
-
-async function testNotification() {
-    const btn = document.getElementById('notif-test-btn');
-    const msg = document.getElementById('notif-message');
-    btn.disabled = true;
-    btn.textContent = 'Sending…';
-    msg.textContent = '';
-    try {
-        const data = await (await fetch(API + '/api/notifications/test',
-                                        { method: 'POST' })).json();
-        msg.className = data.ok ? 'muted' : 'msg-error';
-        msg.textContent = (data.ok ? '✓ ' : '✗ ') + data.message;
-    } catch (e) {
-        msg.className = 'msg-error';
-        msg.textContent = '✗ ' + e;
-    }
-    btn.disabled = false;
-    btn.textContent = 'Send Test';
-}
-
-// ─── PER-SEARCH-ITEM WEBHOOKS ──────────────────────────────────────
-// Each hunt can route its own alerts to its own channel; anything without an
-// override falls back to the global webhook above.
-
-async function loadItemWebhooks() {
-    const container = document.getElementById('item-webhooks');
-    const items = await (await fetch(API + '/api/search-items/webhooks')).json();
-
-    if (!items.length) {
-        container.innerHTML = '<p class="muted">No search items yet.</p>';
-        return;
-    }
-
-    container.innerHTML = items.map(i =>
-        '<div class="webhook-row">'
-        + '<span class="wh-name">' + esc(i.name) + '</span>'
-        + '<span class="badge ' + (i.has_override ? 'badge-green' : 'badge-dim') + '">'
-        + (i.has_override ? 'own channel' : 'global') + '</span>'
-        + '<input type="password" id="wh-' + i.id + '" autocomplete="off"'
-        + ' aria-label="Webhook URL for ' + esc(i.name) + '"'
-        + ' placeholder="' + (i.has_override
-            ? '•••••••• (saved — type to replace)'
-            : 'https://… (leave blank to use the global webhook)') + '">'
-        + '<button class="btn btn-sm" onclick="saveItemWebhook(' + i.id + ')">Save</button>'
-        + (i.has_override
-            ? '<button class="btn btn-sm" onclick="clearItemWebhook(' + i.id + ')">Clear</button>'
-            : '')
-        + '</div>').join('')
-        + '<div id="webhook-message" class="muted" role="status" aria-live="polite"></div>';
-}
-
-async function putItemWebhook(id, url) {
-    const msg = document.getElementById('webhook-message');
-    const data = await (await fetch(API + '/api/search-items/' + id + '/webhook', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ webhook_url: url })
-    })).json();
-
-    if (data.error) {
-        msg.className = 'msg-error';
-        msg.textContent = data.error;
-        return;
-    }
-    msg.className = 'muted';
-    msg.textContent = data.has_override
-        ? 'Saved — this hunt now posts to its own channel.'
-        : 'Cleared — this hunt uses the global webhook again.';
-    loadItemWebhooks();
-}
-
-function saveItemWebhook(id) {
-    const url = document.getElementById('wh-' + id).value.trim();
-    if (!url) {
-        document.getElementById('webhook-message').textContent =
-            'Enter a URL, or use Clear to fall back to the global webhook.';
-        return;
-    }
-    putItemWebhook(id, url);
-}
-
-function clearItemWebhook(id) {
-    putItemWebhook(id, '');
+async function sendTest() {
+    const msg = document.getElementById('notif-msg');
+    msg.textContent = 'Sending…';
+    const data = await (await fetch(API + '/api/notifications/test',
+                                    { method: 'POST' })).json();
+    msg.textContent = (data.ok ? '✓ ' : '✕ ') + data.message;
+    msg.className = data.ok ? 'muted' : 'diag bad';
 }

@@ -62,13 +62,31 @@ def update_theme(data: ThemeUpdate):
     return {"theme": theme}
 
 
+class DealFilters(BaseModel):
+    # Free-form on purpose: the shape belongs to the Deals screen, and pinning
+    # it here would mean a Python change for every filter added to the UI.
+    filters: dict
+
+
+@router.get("/deal-filters")
+def get_deal_filters():
+    """The saved Deals filter state, or null when the user never changed one."""
+    return {"filters": app_settings.get_deal_filters()}
+
+
+@router.put("/deal-filters")
+def update_deal_filters(data: DealFilters):
+    try:
+        app_settings.set_deal_filters(data.filters)
+    except Exception as e:
+        return {"error": str(e)}
+    return {"filters": data.filters}
+
+
 class NotificationSettings(BaseModel):
     enabled: bool | None = None
     # Write-only. Never returned by GET; sending "" clears it.
     webhook_url: str | None = None
-    min_value_factor: float | None = None
-    min_profit: int | None = None
-    max_distance_km: float | None = None
 
 
 @router.get("/notifications")
@@ -95,9 +113,6 @@ def get_notification_settings():
     return {
         "enabled": bool(cfg.discord_enabled),
         "webhook_configured": bool(cfg.discord_webhook_url),
-        "min_value_factor": cfg.discord_min_value_factor,
-        "min_profit": cfg.discord_min_profit,
-        "max_distance_km": cfg.discord_max_distance_km,
         "passed_not_yet_notified": pending,
     }
 
@@ -110,9 +125,6 @@ def update_notification_settings(data: NotificationSettings):
     fields = {
         "discord_enabled": data.enabled,
         "discord_webhook_url": data.webhook_url,
-        "discord_min_value_factor": data.min_value_factor,
-        "discord_min_profit": data.min_profit,
-        "discord_max_distance_km": data.max_distance_km,
     }
     updated = []
     for key, value in fields.items():
@@ -204,51 +216,17 @@ CONFIG_GROUPS = [
         ],
     },
     {
-        "title": "Search-term scoring",
-        "blurb": "The bandit that decides which search terms are worth querying. "
-                 "Over-pruning is the expensive mistake here and an invisible one: "
-                 "a term that stops being queried can never prove itself again.",
-        "fields": [
-            {"key": "term_decay", "label": "History decay per run", "type": "float",
-             "hint": "How much of a term's past survives each observation. 0.9 is "
-                     "a half-life of about 7 runs; lower forgets faster and chases "
-                     "short-term noise."},
-            {"key": "term_min_observations", "label": "Runs before scoring starts",
-             "type": "int",
-             "hint": "Below this a term is always queried, so one unlucky run "
-                     "can't bury it."},
-            {"key": "term_exploration_share", "label": "Share reserved for re-testing",
-             "type": "float",
-             "hint": "Fraction of every run spent on the least recently used terms, "
-                     "so scores can't go stale and a dead term can recover."},
-            {"key": "term_tail_min_yield", "label": "Stop below expected yield",
-             "type": "float",
-             "hint": "Stop querying once the remaining terms are expected to turn "
-                     "up fewer than this many relevant listings between them. "
-                     "0 disables early stopping."},
-            {"key": "term_min_runs_before_trimming",
-             "label": "Runs before a term can be dropped", "type": "int",
-             "hint": "A term is only eligible for the rule above once it has this "
-                     "many runs behind it. On a settled hunt a good term still "
-                     "reads zero for many runs, so a low value here prunes almost "
-                     "the whole pool and cuts scrape runs to minutes."},
-        ],
-    },
-    {
         "title": "Marketplace tuning",
-        "blurb": "Delays are anti-ban measures. Ricardo in particular needs a long one.",
+        "blurb": "Delays are anti-ban measures — ricardo in particular needs a long one. How many terms each marketplace gets is decided by the time budget above, not by a cap.",
         "fields": [
             {"key": "tutti_delay_seconds", "label": "tutti delay (s)", "type": "float"},
-            {"key": "tutti_max_terms", "label": "tutti term cap", "type": "int",
-             "hint": "0 = no cap beyond the time budget."},
             {"key": "ricardo_delay_seconds", "label": "ricardo delay (s)", "type": "float"},
-            {"key": "ricardo_max_terms", "label": "ricardo term cap", "type": "int"},
-            {"key": "ricardo_auction_min_hours", "label": "Skip auctions ending within (h)",
-             "type": "float",
-             "hint": "Long auctions are always registered; this drops ones ending "
-                     "too soon to act on. 0 keeps everything."},
             {"key": "anibis_delay_seconds", "label": "anibis delay (s)", "type": "float"},
-            {"key": "anibis_max_terms", "label": "anibis term cap", "type": "int"},
+            {"key": "ricardo_auction_max_hours",
+             "label": "Skip auctions ending later than (h)", "type": "float",
+             "hint": "A lot closing in three weeks is not actionable now, and its "
+                     "price is a current bid that will have moved by then. "
+                     "0 keeps auctions however far out they end."},
         ],
     },
     {

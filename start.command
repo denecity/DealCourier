@@ -75,5 +75,15 @@ python -m pip install --upgrade pip --quiet
 pip install -e . --quiet
 echo
 echo "[run] Starting DealCourier ...  (Ctrl+C to stop)"
+# Cloudflare tunnel, if it has been set up. Backgrounded and trapped so it dies
+# with the app -- a tunnel outliving the dashboard would serve 502s to the
+# internet. Run scripts/tunnel.ps1 -Setup (or the cloudflared commands it
+# prints) once first.
+if command -v cloudflared >/dev/null 2>&1 && ls ~/.cloudflared/*.json >/dev/null 2>&1; then
+    echo "[run] Starting Cloudflare tunnel -> dealcourier.mykinsky.org"
+    cloudflared --config ~/.cloudflared/config.yml tunnel run &
+    trap 'kill %1 2>/dev/null' EXIT
+fi
+
 python -m dealcourier.main
 deactivate 2>/dev/null || true

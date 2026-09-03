@@ -38,13 +38,14 @@ def webhook_for(listing: Listing, session=None) -> str:
 def notification_blocked_reason(listing: Listing) -> str | None:
     """Why this listing would not be notified, or None if it would be.
 
-    Split out so the Schedule tab can explain a silent webhook instead of
-    leaving you guessing which threshold swallowed it.
+    Every listing that passes its hunt's filters gets an alert. There are no
+    thresholds here any more: the hunt already decided what counts as a deal
+    when it set its price, profit, value-factor and distance bounds, and a
+    second set of global gates on top of that only ever produced silence that
+    was hard to explain. If you want fewer alerts, tighten the hunt.
 
-    Thresholds are strict about unknowns: if you asked for "within 25 km" and
-    the distance is unknown, the listing is not known to qualify, so it is
-    suppressed rather than pushed. Same for profit when the AI produced no
-    estimated value.
+    So the only remaining reasons are structural -- nothing is configured to
+    receive them.
     """
     cfg = get_config()
     if not cfg.discord_enabled:
@@ -53,32 +54,6 @@ def notification_blocked_reason(listing: Listing) -> str | None:
     # when no global one is configured.
     if not webhook_for(listing):
         return "no webhook URL configured"
-
-    if cfg.discord_min_value_factor > 0:
-        if listing.value_factor is None:
-            return "no value factor (not evaluated) and min_value_factor is set"
-        if listing.value_factor < cfg.discord_min_value_factor:
-            return (
-                f"value factor {listing.value_factor} below "
-                f"min_value_factor {cfg.discord_min_value_factor}"
-            )
-
-    if cfg.discord_min_profit > 0:
-        if listing.estimated_value is None:
-            return "no estimated value (not evaluated) and min_profit is set"
-        profit = listing.estimated_value - listing.price
-        if profit < cfg.discord_min_profit:
-            return f"profit {profit} CHF below min_profit {cfg.discord_min_profit} CHF"
-
-    if cfg.discord_max_distance_km > 0:
-        if listing.distance_km is None:
-            return "distance unknown and max_distance_km is set"
-        if listing.distance_km > cfg.discord_max_distance_km:
-            return (
-                f"distance {listing.distance_km} km exceeds "
-                f"max_distance_km {cfg.discord_max_distance_km} km"
-            )
-
     return None
 
 
@@ -188,8 +163,8 @@ def send_notifications_for_passed(listing_ids: list[int]) -> int:
 def send_test_notification() -> tuple[bool, str]:
     """Post a test embed to the configured webhook.
 
-    Returns (ok, message). Deliberately bypasses the value/profit/distance
-    thresholds -- it verifies the webhook itself, not your filter settings.
+    Returns (ok, message). Sends even when notifications are disabled -- it
+    verifies the webhook itself, not whether alerts are switched on.
     """
     cfg = get_config()
     if not cfg.discord_webhook_url:
@@ -207,12 +182,6 @@ def send_test_notification() -> tuple[bool, str]:
     )
     embed.add_embed_field(name="Notifications", inline=True,
                           value="enabled" if cfg.discord_enabled else "**disabled**")
-    embed.add_embed_field(name="Min value factor", inline=True,
-                          value=str(cfg.discord_min_value_factor or "off"))
-    embed.add_embed_field(name="Min profit", inline=True,
-                          value=f"{cfg.discord_min_profit} CHF" if cfg.discord_min_profit else "off")
-    embed.add_embed_field(name="Max distance", inline=True,
-                          value=f"{cfg.discord_max_distance_km} km" if cfg.discord_max_distance_km else "off")
     embed.set_footer(text=f"Sent {utc_now():%Y-%m-%d %H:%M} UTC")
     webhook.add_embed(embed)
 

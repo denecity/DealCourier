@@ -12,15 +12,25 @@ from dealcourier.db.models import Listing, Product
 router = APIRouter(tags=["dashboard"])
 
 
+# How close to its hunt's bar a listing has to land to count as a near miss.
+# The redesign surfaces these as their own verdict because they are the
+# actionable set: right product, thresholds slightly too tight.
+NEAR_MISS_MARGIN = 0.8
+
+
 @router.get("/listings")
 def list_listings(
-    platform: str | None = None,
-    search_item_id: int | None = None,
+    platform: list[str] | None = Query(None),
+    search_item_id: list[int] | None = Query(None),
     passed: str | None = None,
+    verdict: list[str] | None = Query(None),
+    q: str | None = None,
     min_price: int | None = None,
     max_price: int | None = None,
+    min_value_factor: float | None = None,
     max_distance_km: float | None = None,
     max_auction_hours: float | None = None,
+    listed_within_hours: float | None = None,
     sort: str = "scraped_at",
     order: str = "desc",
     page: int = Query(1, ge=1),
@@ -30,10 +40,20 @@ def list_listings(
     try:
         query = select(Listing)
 
+        # Multi-select: the Deals filter panel uses chip groups, so each of
+        # these is a set-membership test rather than an equality one. An empty
+        # list means "no filter", same as omitting it.
         if platform:
-            query = query.where(Listing.platform == platform)
-        if search_item_id is not None:
-            query = query.where(Listing.search_item_id == search_item_id)
+            query = query.where(Listing.platform.in_(platform))
+        if search_item_id:
+            query = query.where(Listing.search_item_id.in_(search_item_id))
+
+        if q:
+            needle = f"%{q.strip()}%"
+            query = query.where(or_(
+                Listing.title.ilike(needle),
+                Listing.description.ilike(needle),
+            ))
         # "passed" is really a verdict selector now. Relevance is judged
         # independently of the price/profit thresholds, so "right product" is a
         # strictly wider set than "passed", and the difference between them is
@@ -50,6 +70,53 @@ def list_listings(
             )
         elif passed == "irrelevant":
             query = query.where(Listing.is_relevant == False)
+
+        # The chip version. Several verdicts OR together, so this is built as a
+        # list of conditions rather than a chain of ANDed wheres.
+        if verdict:
+            clauses = []
+            for name in verdict:
+                if name == "passed":
+                    clauses.append(Listing.passed_filters == True)
+                elif name == "near_miss":
+                    # Right product, failed the bar, but close enough that
+                    # loosening the threshold would catch it.
+                    clauses.append(and_(
+                        Listing.is_relevant == True,
+                        Listing.passed_filters == False,
+                        Listing.value_factor.is_not(None),
+                        Listing.value_factor >= NEAR_MISS_MARGIN,
+                    ))
+                elif name == "relevant":
+                    clauses.append(Listing.is_relevant == True)
+                elif name == "irrelevant":
+                    clauses.append(Listing.is_relevant == False)
+                elif name == "dismissed":
+                    clauses.append(Listing.dismissed_at.is_not(None))
+                elif name == "shortlisted":
+                    clauses.append(Listing.shortlisted == True)
+            if clauses:
+                query = query.where(or_(*clauses))
+
+        # Dismissed listings are hidden unless explicitly asked for: the queue
+        # is a triage inbox, and something you threw out should stay gone.
+        if not (verdict and "dismissed" in verdict):
+            query = query.where(Listing.dismissed_at.is_(None))
+
+        if min_value_factor is not None:
+            query = query.where(
+                Listing.value_factor.is_not(None),
+                Listing.value_factor >= min_value_factor,
+            )
+
+        # Falls back to scraped_at when the marketplace did not give us a
+        # posting time, which is better than dropping the listing from a
+        # "listed in the last 12h" view it probably belongs in.
+        if listed_within_hours is not None:
+            cutoff = utc_now() - timedelta(hours=listed_within_hours)
+            query = query.where(
+                func.coalesce(Listing.listed_at, Listing.scraped_at) >= cutoff
+            )
         if min_price is not None:
             query = query.where(Listing.price >= min_price)
         if max_price is not None:
@@ -271,6 +338,8 @@ def _listing_to_dict(listing: Listing) -> dict:
         "evaluated": listing.evaluated,
         "eval_reasoning": listing.eval_reasoning,
         "is_relevant": listing.is_relevant,
+        "shortlisted": bool(listing.shortlisted),
+        "dismissed": listing.dismissed_at is not None,
         "relevance_reason": listing.relevance_reason,
         "estimated_value": listing.estimated_value,
         "value_factor": listing.value_factor,

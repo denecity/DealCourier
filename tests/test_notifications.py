@@ -49,40 +49,38 @@ def test_blocked_without_webhook(cfg):
     assert "webhook" in notification_blocked_reason(listing())
 
 
-def test_value_factor_threshold(cfg):
-    cfg.discord_min_value_factor = 2.0
-    assert notification_blocked_reason(listing(value_factor=2.5)) is None
-    assert "below" in notification_blocked_reason(listing(value_factor=1.2))
+def test_a_passing_listing_is_always_notified(cfg):
+    """No thresholds here any more. The hunt already decided what counts as a
+    deal when it set its price, profit, value-factor and distance bounds; a
+    second set of global gates on top only produced silence that was hard to
+    explain. 123 passing listings sat unsent behind them."""
+    for listing_obj in (
+        listing(value_factor=1.01),          # barely above water
+        listing(value_factor=None),          # never evaluated for value
+        listing(estimated_value=None),       # no estimate at all
+        listing(distance_km=None),           # location never resolved
+        listing(distance_km=900.0),          # the other end of the country
+        listing(price=0),                    # free
+    ):
+        assert notification_blocked_reason(listing_obj) is None
 
 
-def test_profit_threshold(cfg):
-    cfg.discord_min_profit = 100
-    assert notification_blocked_reason(listing(price=100, estimated_value=300)) is None
-    assert "profit" in notification_blocked_reason(listing(price=100, estimated_value=150))
+def test_the_only_reasons_left_are_structural(cfg):
+    """Nothing configured to receive them -- not "not good enough"."""
+    cfg.discord_enabled = False
+    assert "disabled" in notification_blocked_reason(listing())
+
+    cfg.discord_enabled = True
+    cfg.discord_webhook_url = ""
+    assert "webhook" in notification_blocked_reason(listing())
 
 
-def test_distance_threshold(cfg):
-    cfg.discord_max_distance_km = 25
-    assert notification_blocked_reason(listing(distance_km=10)) is None
-    assert "exceeds" in notification_blocked_reason(listing(distance_km=90))
-
-
-# ─── Unknowns are suppressed, not waved through ──────────────
-
-def test_unknown_distance_is_suppressed_when_a_bound_is_set(cfg):
-    """You asked for 'within 25 km'; an unresolvable location is not known to
-    qualify. Previously this filter was skipped and the alert went out."""
-    cfg.discord_max_distance_km = 25
-    assert "unknown" in notification_blocked_reason(listing(distance_km=None))
-
-
-def test_unknown_distance_is_fine_when_no_bound_is_set(cfg):
-    assert notification_blocked_reason(listing(distance_km=None)) is None
-
-
-def test_unevaluated_listing_is_suppressed_when_profit_bound_is_set(cfg):
-    cfg.discord_min_profit = 50
-    assert "estimated value" in notification_blocked_reason(listing(estimated_value=None))
+def test_the_gate_settings_are_gone_from_config(cfg):
+    """Leaving them on the dataclass would let a stale config.yaml silently
+    keep filtering, which is exactly the failure being removed."""
+    for key in ("discord_min_value_factor", "discord_min_profit",
+                "discord_max_distance_km"):
+        assert not hasattr(cfg, key), f"{key} still exists"
 
 
 # ─── Alert shape ──────────────────────────────────────
@@ -180,19 +178,19 @@ def test_bool_and_float_values_round_trip_through_config(tmp_path):
     path.write_text(
         "# keep me\n"
         "discord_enabled: false   # trailing\n"
-        "discord_max_distance_km: 0.0\n",
+        "ai_max_tokens: 4096\n",
         encoding="utf-8",
     )
     load_config(str(path))
 
     set_config_value("discord_enabled", True)
-    set_config_value("discord_max_distance_km", 25.0)
+    set_config_value("ai_max_tokens", 8192)
 
     import yaml
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     # Must be a real YAML bool, not the string "True"
     assert data["discord_enabled"] is True
-    assert data["discord_max_distance_km"] == 25.0
+    assert data["ai_max_tokens"] == 8192
     assert "# keep me" in path.read_text(encoding="utf-8")
     assert "# trailing" in path.read_text(encoding="utf-8")
 

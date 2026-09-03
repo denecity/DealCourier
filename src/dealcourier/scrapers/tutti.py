@@ -21,7 +21,6 @@ class TuttiScraper(BaseScraper):
         cfg = get_config()
         self.timeout = timeout
         self.delay = cfg.tutti_delay_seconds
-        self.max_terms = cfg.tutti_max_terms
         self._client = httpx.Client(
             timeout=timeout,
             headers={

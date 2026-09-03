@@ -49,45 +49,50 @@ def scraper(db):
 
 
 def test_plain_buy_now(scraper):
-    r = scraper._parse_article(article(buy_now=200), {"ending_too_soon": 0})
+    r = scraper._parse_article(article(buy_now=200), {"ending_too_far_out": 0})
     assert r.price == 200 and r.has_buy_now is True and r.auction_end_at is None
 
 
-def test_pure_auction_kept_when_far_out(scraper):
+def test_pure_auction_kept_when_closing_soon(scraper):
+    """An auction ending in two hours is exactly the actionable case."""
     r = scraper._parse_article(
-        article(hours_from_now=48, bid=50, has_auction=True), {"ending_too_soon": 0})
+        article(hours_from_now=2, bid=50, has_auction=True), {"ending_too_far_out": 0})
     assert r.has_buy_now is False and r.auction_end_at is not None and r.price == 50
 
 
-def test_pure_auction_dropped_when_ending_too_soon(scraper):
-    stats = {"ending_too_soon": 0}
+def test_pure_auction_dropped_when_ending_too_far_out(scraper):
+    """A lot closing in three weeks is not something to act on now, and the
+    price stored for it is a current bid that will have moved long before it
+    matters."""
+    stats = {"ending_too_far_out": 0}
     r = scraper._parse_article(
-        article(hours_from_now=1, bid=50, has_auction=True), stats)
-    assert r is None and stats["ending_too_soon"] == 1
+        article(hours_from_now=24 * 21, bid=50, has_auction=True), stats)
+    assert r is None and stats["ending_too_far_out"] == 1
 
 
-def test_hybrid_prefers_buy_now_price_and_ignores_min_hours(scraper):
-    """A hybrid ending in 1h is still buyable now, so it must survive -- and be
-    priced at the buy-now price, not the (rising) current bid."""
-    stats = {"ending_too_soon": 0}
+def test_hybrid_survives_however_far_out_it_ends(scraper):
+    """A hybrid can be bought outright right now, so the auction deadline is
+    irrelevant to it -- and it is priced at the buy-now price, not the
+    (rising) current bid."""
+    stats = {"ending_too_far_out": 0}
     r = scraper._parse_article(
-        article(hours_from_now=1, buy_now=300, bid=50, has_auction=True), stats)
+        article(hours_from_now=24 * 21, buy_now=300, bid=50, has_auction=True), stats)
     assert r is not None
     assert r.price == 300
     assert r.has_buy_now is True
     assert r.auction_end_at is not None     # auction component still recorded
-    assert stats["ending_too_soon"] == 0
+    assert stats["ending_too_far_out"] == 0
 
 
 def test_auction_end_is_naive_utc(scraper):
     """The DB column is tz-naive; a tz-aware value would compare wrongly."""
     r = scraper._parse_article(
-        article(hours_from_now=48, bid=10, has_auction=True), {"ending_too_soon": 0})
+        article(hours_from_now=2, bid=10, has_auction=True), {"ending_too_far_out": 0})
     assert r.auction_end_at.tzinfo is None
 
 
 def test_unpriced_article_rejected(scraper):
-    assert scraper._parse_article(article(), {"ending_too_soon": 0}) is None
+    assert scraper._parse_article(article(), {"ending_too_far_out": 0}) is None
 
 
 # ─── Per-term log line ───────────────────────────────────────────────────

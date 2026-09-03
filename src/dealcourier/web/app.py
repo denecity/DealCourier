@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from dealcourier.web.routers import (
     analytics,
     dashboard,
+    hunts,
     logs,
     prompts,
     scheduler,
@@ -22,6 +23,7 @@ app = FastAPI(title="DealCourier", version="2.0.0")
 # Register API routers
 app.include_router(dashboard.router, prefix="/api")
 app.include_router(analytics.router, prefix="/api")
+app.include_router(hunts.router, prefix="/api")
 app.include_router(search_items.router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(scheduler.router, prefix="/api")

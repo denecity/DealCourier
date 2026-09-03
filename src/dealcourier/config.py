@@ -21,20 +21,11 @@ PROMPT_MODEL_CHAINS = {
 }
 
 
-# Theme ids the dashboard ships. Must stay in sync with the [data-theme="..."]
-# blocks in the stylesheet and the THEMES array in index.html; the API rejects
-# anything not in this set so a bad value can never be written to config.yaml.
-VALID_THEMES = (
-    "midnight",
-    "daylight",
-    "vaporwave",
-    "cottoncandy",
-    "matrix",
-    "sepia",
-    "cyberpunk",
-    "abyss",
-)
-DEFAULT_THEME = "midnight"
+# The two themes the redesign ships: Ink (dark) and Paper (warm light). The
+# API rejects anything else, so a stale config.yaml naming one of the old eight
+# falls back to the default rather than rendering an undefined palette.
+VALID_THEMES = ("dark", "light")
+DEFAULT_THEME = "dark"
 
 
 def resolve_model(*keys: str) -> str:
@@ -74,7 +65,7 @@ class Config:
     # Dashboard colour theme. Set from the picker in the top-right of the web
     # UI, which writes the choice back here so it follows you across browsers
     # and machines rather than living in one browser's localStorage.
-    theme: str = "midnight"
+    theme: str = "dark"
 
     # Distances are measured from here. Any Swiss 4-digit PLZ; defaults to
     # Zurich HB. An unknown code falls back to Zurich with a warning.
@@ -123,51 +114,27 @@ class Config:
     # tighter budget spends the time on the terms that actually find things.
     # 0 = no budget, query the entire pool every run.
     platform_time_budget_minutes: float = 20.0
-    # ─── Search-term scoring ──────────────────────────────────────
-    # The bandit that decides which search terms are worth querying. Defaults
-    # are conservative: over-pruning is expensive and invisible, because a term
-    # that stops being queried can never prove itself again.
-    #
-    # How much of a term's history survives each observation. 0.9 is a half-life
-    # of about 7 runs; lower forgets faster and chases short-term noise.
-    term_decay: float = 0.9
-    # Runs before a term stops being force-included and starts being sampled on
-    # its measured score.
-    term_min_observations: int = 3
-    # Share of every run reserved for re-testing the least recently used terms,
-    # so scores can't go stale and a dead term can recover.
-    term_exploration_share: float = 0.10
-    # Stop querying the tail of a run once the terms left are expected to yield
-    # fewer than this many relevant listings between them. 0 = never stop early.
-    term_tail_min_yield: float = 0.02
-    # ...but only once a term has this many runs behind it. Separate from
-    # term_min_observations on purpose: 3 runs is enough to stop *guaranteeing* a
-    # term a slot, and nowhere near enough to justify dropping it. At a measured
-    # ~0.005 relevant listings per term per run, a perfectly good term shows zero
-    # for many runs in a row, so a low bar here prunes almost the whole pool.
-    term_min_runs_before_trimming: int = 25
-
     # ─── Scraper: Tutti ──────────────────────────────────────
     tutti_delay_seconds: float = 2.0
-    tutti_max_terms: int = 0        # 0 = no limit
 
     # ─── Scraper: Ricardo ──────────────────────────────────────
     # Whether auctions and free listings are kept is decided per search item
     # (include_auctions / include_free), not globally. This bound only stops
     # auctions that end too soon to act on from being stored at all.
     ricardo_delay_seconds: float = 30.0
-    ricardo_max_terms: int = 0      # 0 = no limit
-    ricardo_auction_min_hours: float = 12.0  # skip auctions ending sooner than this
+    # Auctions ending further out than this are skipped. A lot closing in three
+    # weeks is not something to act on now, and storing it means its price is a
+    # current bid that will have moved by the time it matters.
+    # 0 = keep auctions however far out they end.
+    ricardo_auction_max_hours: float = 72.0
 
     # ─── Scraper: Anibis ──────────────────────────────────────
     anibis_delay_seconds: float = 2.0
-    anibis_max_terms: int = 0       # 0 = no limit
 
     # ─── Notifications ──────────────────────────────────────
+    # Master switch only. Everything that passes a hunt's filters is notified;
+    # per-hunt thresholds are the place to be selective.
     discord_enabled: bool = True
-    discord_min_value_factor: float = 0.0   # only notify if value_factor >= this
-    discord_min_profit: int = 0             # only notify if profit >= this (CHF)
-    discord_max_distance_km: float = 0.0    # 0 = no limit
 
 
 _config: Config | None = None

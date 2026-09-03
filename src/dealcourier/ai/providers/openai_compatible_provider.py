@@ -53,12 +53,17 @@ class OpenAICompatibleProvider(BaseProvider):
             "HTTP-Referer": APP_URL,
         }
 
-    def list_models(self) -> list[str]:
-        """Fetch the model ids this backend offers, via GET /models.
+    def list_models(self) -> list[dict]:
+        """Models this backend offers, via GET /models.
 
-        Every OpenAI-compatible backend exposes this, but it is best-effort --
-        returns an empty list on any failure so the caller can fall back to
-        free-text entry rather than blocking the UI.
+        Returns `{"id", "prompt", "completion"}` per model, where the two
+        prices are USD per *token* or None. Pricing is not part of the
+        OpenAI-compatible spec -- OpenRouter reports it, most backends do not --
+        so it is surfaced when present and simply omitted otherwise rather than
+        guessed at.
+
+        Best-effort throughout: any failure returns an empty list so the caller
+        can fall back to free-text entry rather than blocking the UI.
         """
         if not self._api_key or not self._base_url:
             return []
@@ -78,11 +83,32 @@ class OpenAICompatibleProvider(BaseProvider):
             logger.warning(f"Unexpected /models payload from {url}")
             return []
 
-        ids = [
-            e["id"] for e in entries
+        def price(entry, key):
+            pricing = entry.get("pricing")
+            if not isinstance(pricing, dict):
+                return None
+            try:
+                value = float(pricing.get(key))
+            except (TypeError, ValueError):
+                return None
+            # Free models report "0"; that is a real answer, not a missing one.
+            return value if value >= 0 else None
+
+        models = [
+            {
+                "id": e["id"],
+                "prompt": price(e, "prompt"),
+                "completion": price(e, "completion"),
+            }
+            for e in entries
             if isinstance(e, dict) and isinstance(e.get("id"), str)
         ]
-        return sorted(set(ids))
+        seen, unique = set(), []
+        for model in sorted(models, key=lambda m: m["id"]):
+            if model["id"] not in seen:
+                seen.add(model["id"])
+                unique.append(model)
+        return unique
 
     def complete(
         self,

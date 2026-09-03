@@ -32,7 +32,13 @@ class PlatformProgress:
 
 @dataclass
 class RunProgress:
-    search_item: str
+    """One cycle, not one hunt.
+
+    Marketplace workers are shared by every hunt, so several hunts are in
+    flight at once and there is no single "current" one to name.
+    """
+
+    hunts: list[str]
     started_at: object
     platforms: dict[str, PlatformProgress] = field(default_factory=dict)
 
@@ -41,10 +47,10 @@ _lock = threading.Lock()
 _current: RunProgress | None = None
 
 
-def start_run(search_item: str) -> None:
+def start_cycle(hunts: list[str]) -> None:
     global _current
     with _lock:
-        _current = RunProgress(search_item=search_item, started_at=utc_now())
+        _current = RunProgress(hunts=list(hunts), started_at=utc_now())
 
 
 def start_platform(platform: str, terms_total: int) -> None:
@@ -78,7 +84,7 @@ def finish_platform(platform: str) -> None:
             entry.finished = True
 
 
-def finish_run() -> None:
+def finish_cycle() -> None:
     global _current
     with _lock:
         _current = None
@@ -109,7 +115,10 @@ def snapshot() -> dict | None:
 
         started = _current.started_at
         return {
-            "search_item": _current.search_item,
+            "hunts": list(_current.hunts),
+            # Kept for the current Schedule tab, which shows one name. The
+            # redesign's Engine card lists them all.
+            "search_item": ", ".join(_current.hunts),
             "started_at": started.isoformat() if started else None,
             "elapsed_seconds": round((utc_now() - started).total_seconds()) if started else 0,
             "platforms": platforms,

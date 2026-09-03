@@ -28,7 +28,6 @@ class AnibisScraper(BaseScraper):
         cfg = get_config()
         self.timeout = timeout
         self.delay = cfg.anibis_delay_seconds
-        self.max_terms = cfg.anibis_max_terms
         self._client = httpx.Client(
             timeout=timeout,
             headers={

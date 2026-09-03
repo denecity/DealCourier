@@ -42,6 +42,21 @@ if %errorlevel%==0 (
     set "USE_UV=0"
 )
 
+REM ─────────────────────────────────────────────────────────────
+REM  Cloudflare tunnel. Started in its own window so closing the
+REM  dashboard also takes the public hostname down -- a tunnel
+REM  outliving the app it fronts would serve 502s to the internet.
+REM  Skipped silently when cloudflared is not set up yet; run
+REM  scripts\tunnel.ps1 -Setup to be walked through it.
+REM ─────────────────────────────────────────────────────────────
+if exist "%USERPROFILE%\.cloudflared\*.json" (
+    echo [run] Starting Cloudflare tunnel -^> dealcourier.mykinsky.org
+    start "DealCourier tunnel" /min powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\tunnel.ps1"
+) else (
+    echo [info] Public hostname not set up yet. To publish the dashboard at
+    echo        dealcourier.mykinsky.org run:  powershell -File scripts\tunnel.ps1 -Setup
+)
+
 if "%USE_UV%"=="1" (
     echo [run] uv detected -- syncing dependencies
     uv sync
@@ -67,6 +82,7 @@ call ".venv\Scripts\activate.bat"
 python -m pip install --upgrade pip >nul
 pip install -e .
 if errorlevel 1 ( echo [error] pip install failed & pause & exit /b 1 )
+
 
 echo.
 echo [run] Starting DealCourier ...  (Ctrl+C to stop)

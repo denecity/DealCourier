@@ -4,376 +4,119 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DealCourier</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%236366f1'/%3E%3Cpath d='M12 4l7 3.5v6L12 17l-7-3.5v-6L12 4z' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M12 4v13M5 7.5l7 3.5 7-3.5' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%235eead4'/%3E%3Cpath d='M12 4l7 3.5v6L12 17l-7-3.5v-6L12 4z' fill='none' stroke='%23131220' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M12 4v13M5 7.5l7 3.5 7-3.5' fill='none' stroke='%23131220' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/css/themes.css?v=__STATIC_VERSION__">
     <link rel="stylesheet" href="/static/css/app.css?v=__STATIC_VERSION__">
     <script>
         // config.yaml is the source of truth for the theme, but fetching it is
-        // async — this applies the last-known value before first paint so the
-        // page doesn't flash the default palette on every load. The server
-        // value is reconciled in initThemePicker().
+        // async - this applies the last-known value before first paint so the
+        // page doesn't flash the other palette on every load. The server value
+        // is reconciled once settings load.
         try {
             document.documentElement.dataset.theme =
-                localStorage.getItem('dc-theme') || 'midnight';
-        } catch (e) { /* localStorage blocked — fall back to the default */ }
+                localStorage.getItem('dc-theme') || 'dark';
+        } catch (e) { /* localStorage blocked - fall back to the default */ }
     </script>
 </head>
 <body>
-    <header>
-        <h1>DealCourier</h1>
-        <div class="tabs" role="tablist">
-            <button class="tab active" data-panel="listings" role="tab" aria-selected="true" aria-controls="panel-listings">Listings</button>
-            <button class="tab" data-panel="analytics" role="tab" aria-selected="false" aria-controls="panel-analytics">Analytics</button>
-            <button class="tab" data-panel="search-config" role="tab" aria-selected="false" aria-controls="panel-search-config">Search Config</button>
-            <button class="tab" data-panel="prompts" role="tab" aria-selected="false" aria-controls="panel-prompts">Prompts</button>
-            <button class="tab" data-panel="schedule" role="tab" aria-selected="false" aria-controls="panel-schedule">Schedule</button>
-            <button class="tab" data-panel="products" role="tab" aria-selected="false" aria-controls="panel-products">Products</button>
-            <button class="tab" data-panel="logs" role="tab" aria-selected="false" aria-controls="panel-logs">Logs</button>
-            <button class="tab" data-panel="settings" role="tab" aria-selected="false" aria-controls="panel-settings">Settings</button>
+<div class="app" id="app">
+
+    <!-- ─── Left rail, persistent ─────────────────────────── -->
+    <aside class="rail">
+        <div class="rail-head"><div class="wordmark">DealCourier</div></div>
+
+        <nav class="rail-nav" id="rail-nav" aria-label="Screens">
+            <button class="nav-item on" data-screen="deals" onclick="go('deals')">
+                <span class="label">Deals</span>
+                <span class="nav-count live" id="nav-deals"></span>
+            </button>
+
+            <button class="nav-item" data-screen="hunts" onclick="go('hunts')">
+                <span class="label">Hunts</span>
+                <span class="nav-count" id="nav-hunts"></span>
+            </button>
+            <div class="nav-sub" id="rail-hunts"></div>
+
+            <button class="nav-item" data-screen="engine" onclick="go('engine')">
+                <span class="label">Engine</span>
+                <span class="nav-count" id="nav-engine"></span>
+            </button>
+
+            <button class="nav-item" data-screen="settings" onclick="go('settings')">
+                <span class="label">Settings</span>
+            </button>
+        </nav>
+
+        <div class="rail-scrape" id="rail-scrape" hidden></div>
+    </aside>
+
+    <!-- ─── 1 · Deals ─────────────────────────────────────── -->
+    <section class="screen on" id="screen-deals">
+        <div class="queue">
+            <div class="queue-head">
+                <div class="queue-title">
+                    <h1 class="screen-title">Deals</h1>
+                    <span class="count" id="deal-count"></span>
+                </div>
+                <div class="queue-tools">
+                    <input type="search" class="round" id="deal-search"
+                           placeholder="Search titles and descriptions"
+                           aria-label="Search deals">
+                    <button class="btn sm" id="filter-btn" onclick="toggleFilters()"
+                            aria-expanded="false">Filters <span id="filter-count"></span></button>
+                </div>
+            </div>
+            <div id="deal-filters" hidden></div>
+            <div class="section-rule">
+                <span class="eyebrow" id="queue-eyebrow">Newest first</span>
+                <span class="line"></span>
+            </div>
+            <div class="queue-list" id="deal-list"></div>
         </div>
-        <div class="stats-bar" id="stats-bar"></div>
-        <select class="theme-picker" id="theme-picker" title="Colour theme"
-                onchange="setTheme(this.value)"></select>
-    </header>
+        <div class="detail" id="deal-detail"></div>
+    </section>
 
-    <main>
-        <!-- LISTINGS PANEL -->
-        <div class="panel active" id="panel-listings" role="tabpanel" tabindex="0">
-            <div class="filter-bar">
-                <select id="filter-search-item" aria-label="Filter by search item" title="Show only listings found for one search item">
-                    <option value="">All Search Items</option>
-                </select>
-                <select id="filter-platform" aria-label="Filter by platform">
-                    <option value="">All Platforms</option>
-                    <option value="tutti">Tutti</option>
-                    <option value="ricardo">Ricardo</option>
-                    <option value="anibis">Anibis</option>
-                </select>
-                <select id="filter-passed" aria-label="Filter by verdict">
-                    <option value="">All</option>
-                    <option value="true" selected>Passed</option>
-                    <option value="relevant">Right product</option>
-                    <option value="relevant_not_passed">Right product, didn't pass</option>
-                    <option value="irrelevant">Wrong product</option>
-                    <option value="false">Filtered Out</option>
-                </select>
-                <input type="number" id="filter-min-price" aria-label="Minimum price in CHF" placeholder="Min Price" style="width:100px">
-                <input type="number" id="filter-max-price" aria-label="Maximum price in CHF" placeholder="Max Price" style="width:100px">
-                <input type="number" id="filter-max-distance" aria-label="Maximum distance in km" placeholder="Max km" style="width:90px"
-                       title="Only listings within this distance. Listings with no known distance are excluded.">
-                <input type="number" id="filter-max-auction-hours" aria-label="Maximum hours until auction end" placeholder="Ends in &lt;h" style="width:100px"
-                       title="Hide auctions ending later than this. Sofortkäufe and classifieds have no deadline, so they always stay visible; auctions that already ended are dropped.">
-                <select id="filter-sort" aria-label="Sort listings by">
-                    <option value="scraped_at">Date Scraped</option>
-                    <option value="price">Price</option>
-                    <option value="estimated_value">Est. Value</option>
-                    <option value="value_factor">Value Factor</option>
-                    <option value="confidence">Confidence</option>
-                    <option value="distance_km">Distance</option>
-                </select>
-                <select id="filter-order" aria-label="Sort direction">
-                    <option value="desc">Desc</option>
-                    <option value="asc">Asc</option>
-                </select>
-                <button class="btn btn-primary" onclick="loadListings()">Filter</button>
+    <!-- ─── 2 · Hunts ─────────────────────────────────────── -->
+    <section class="screen" id="screen-hunts">
+        <div style="flex:1;min-width:0;display:flex;flex-direction:column" id="hunts-root"></div>
+    </section>
+
+    <!-- ─── 3 · Engine ────────────────────────────────────── -->
+    <section class="screen" id="screen-engine">
+        <div class="engine-main" id="engine-main"></div>
+        <div class="logcol">
+            <div class="logcol-head">
+                <span class="eyebrow">Live log</span>
+                <span style="margin-left:auto"></span>
+                <button class="chip on" data-level="" onclick="setLogLevel(this,'')">all</button>
+                <button class="chip" data-level="WARNING" onclick="setLogLevel(this,'WARNING')">warn</button>
+                <button class="chip" data-level="ERROR" onclick="setLogLevel(this,'ERROR')">error</button>
             </div>
-            <div id="listings-container"></div>
-            <div class="pagination" id="listings-pagination"></div>
+            <div class="loglist" id="loglist"></div>
         </div>
+    </section>
 
-        <!-- SEARCH CONFIG PANEL -->
-        <!-- ANALYTICS PANEL -->
-        <div class="panel" id="panel-analytics" role="tabpanel" tabindex="0">
-            <div class="filter-bar">
-                <select id="an-item" aria-label="Search item to analyse"
-                        onchange="renderAnalytics()"></select>
-                <button class="btn btn-sm" onclick="renderAnalytics()">Refresh</button>
-            </div>
-            <div id="analytics-body"></div>
-        </div>
+    <!-- ─── 4 · Settings ──────────────────────────────────── -->
+    <section class="screen" id="screen-settings">
+        <div class="scroller"><div class="settings-col" id="settings-root"></div></div>
+    </section>
+</div>
 
-        <div class="panel" id="panel-search-config" role="tabpanel" tabindex="0">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px">
-                <h2 style="font-size:18px">Search Items</h2>
-                <button class="btn btn-primary" onclick="showSearchItemModal()">+ New Search Item</button>
-            </div>
-            <div id="search-items-container"></div>
-        </div>
+<div class="backdrop" id="backdrop" hidden onclick="if(event.target===this)closeModal()">
+    <div class="modal" id="modal" role="dialog" aria-modal="true"></div>
+</div>
 
-        <!-- PROMPTS PANEL -->
-        <div class="panel" id="panel-prompts" role="tabpanel" tabindex="0">
-            <h2 style="font-size:18px;margin-bottom:20px">Prompt Templates</h2>
-            <div id="prompts-container"></div>
-        </div>
-
-        <!-- SCHEDULE PANEL -->
-        <div class="panel" id="panel-schedule" role="tabpanel" tabindex="0">
-            <div class="card sched-card">
-                <h3>Scrape schedule</h3>
-                <div id="scheduler-status"></div>
-            </div>
-            <h3 class="section-heading">Scrape runs</h3>
-            <div id="scrape-runs-container"></div>
-        </div>
-
-        <!-- SETTINGS PANEL -->
-        <div class="panel" id="panel-settings" role="tabpanel" tabindex="0">
-            <div class="card settings-card">
-                <div class="card-head">
-                    <h3>Notifications</h3>
-                    <span id="notif-status" class="badge badge-dim">…</span>
-                </div>
-                <p class="section-blurb">
-                    Passed listings are pushed to a Discord channel. In Discord:
-                    <em>channel settings &rarr; Integrations &rarr; Webhooks &rarr; New Webhook &rarr; Copy URL</em>.
-                </p>
-                <div class="form-group">
-                    <label for="notif-webhook">Webhook URL</label>
-                    <input type="password" id="notif-webhook" autocomplete="off"
-                           placeholder="https://discord.com/api/webhooks/…"
-                           aria-label="Discord webhook URL">
-                    <div class="field-hint">
-                        Stored in <code>config.yaml</code> (gitignored) and never shown again
-                        after saving. Leave blank to keep the current one.
-                    </div>
-                </div>
-                <div class="field-grid">
-                    <div class="form-group">
-                        <label for="notif-min-factor">Min value factor</label>
-                        <input type="number" step="0.1" id="notif-min-factor" placeholder="0 = off">
-                    </div>
-                    <div class="form-group">
-                        <label for="notif-min-profit">Min profit (CHF)</label>
-                        <input type="number" id="notif-min-profit" placeholder="0 = off">
-                    </div>
-                    <div class="form-group">
-                        <label for="notif-max-distance">Max distance (km)</label>
-                        <input type="number" step="1" id="notif-max-distance" placeholder="0 = off">
-                    </div>
-                </div>
-                <div class="sched-row">
-                    <label class="toggle-row">
-                        <button class="toggle" id="notif-enabled" role="switch" aria-checked="false"
-                                aria-label="Enable notifications" onclick="toggleSwitch(this)"></button>
-                        Enabled
-                    </label>
-                    <button class="btn btn-primary btn-sm" onclick="saveNotificationSettings()">Save</button>
-                    <button class="btn btn-sm" id="notif-test-btn" onclick="testNotification()">Send test</button>
-                    <span id="notif-message" role="status" aria-live="polite" class="muted"></span>
-                </div>
-            </div>
-
-            <div class="card settings-card">
-                <h3>Per-hunt channels</h3>
-                <p class="section-blurb">
-                    Route one search item's alerts to its own Discord channel.
-                    Anything without an override uses the global webhook above.
-                </p>
-                <div id="item-webhooks"></div>
-            </div>
-
-            <div class="card settings-card">
-                <h3>Marketplaces</h3>
-                <p class="section-blurb">
-                    Globally enable or disable scrapers. A search item can still
-                    narrow this further in its own configuration.
-                </p>
-                <div id="shop-toggles" class="toggle-group"></div>
-            </div>
-
-            <div id="config-groups"></div>
-
-            <div class="save-bar">
-                <button class="btn btn-primary" onclick="saveConfig()">Save settings</button>
-                <span id="config-message" role="status" aria-live="polite" class="muted"></span>
-            </div>
-        </div>
-
-        <!-- PRODUCTS PANEL -->
-        <div class="panel" id="panel-products" role="tabpanel" tabindex="0">
-            <h2 style="font-size:18px;margin-bottom:20px">Product Knowledge Base</h2>
-            <div id="products-container"></div>
-        </div>
-
-        <!-- LOGS PANEL -->
-        <div class="panel" id="panel-logs" role="tabpanel" tabindex="0">
-            <div class="filter-bar">
-                <select id="log-level-filter" aria-label="Filter logs by level">
-                    <option value="">All Levels</option>
-                    <option value="DEBUG">DEBUG</option>
-                    <option value="INFO">INFO</option>
-                    <option value="WARNING">WARNING</option>
-                    <option value="ERROR">ERROR</option>
-                </select>
-                <input type="text" id="log-search" aria-label="Search logs" placeholder="Search logs..." style="width:250px">
-                <button class="btn" onclick="loadLogs()">Search</button>
-                <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-left:auto">
-                    Auto-scroll
-                    <button class="toggle on" id="log-autoscroll" role="switch" aria-checked="true" aria-label="Auto-scroll logs" onclick="toggleSwitch(this)"></button>
-                </label>
-            </div>
-            <div class="log-container" id="log-container"></div>
-        </div>
-    </main>
-
-    <!-- SEARCH ITEM MODAL -->
-    <div class="modal-overlay" id="search-item-modal" role="dialog" aria-modal="true" aria-labelledby="search-item-modal-title">
-        <div class="modal">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px">
-                <h2 id="search-item-modal-title" style="margin-bottom:0">New Search Item</h2>
-                <button class="btn" onclick="showAiGenerateModal()" title="Describe what you want to hunt and let the AI fill in every field">&#10022; Generate with AI</button>
-            </div>
-            <input type="hidden" id="si-edit-id">
-            <div class="form-group">
-                <label>Name</label>
-                <input type="text" id="si-name" placeholder="e.g. RTX 4060">
-            </div>
-            <div class="form-group">
-                <label>Platforms</label>
-                <div style="display:flex;gap:12px">
-                    <label style="font-size:13px"><input type="checkbox" id="si-plat-tutti" checked> Tutti</label>
-                    <label style="font-size:13px"><input type="checkbox" id="si-plat-ricardo"> Ricardo</label>
-                    <label style="font-size:13px"><input type="checkbox" id="si-plat-anibis"> Anibis</label>
-                </div>
-            </div>
-            <div class="form-group">
-                <label>Specific Search Prompt</label>
-                <textarea id="si-specific-prompt" placeholder="Guidance for generating specific search terms..."></textarea>
-            </div>
-            <div class="form-group">
-                <label>General Search Prompt</label>
-                <textarea id="si-general-prompt" placeholder="Guidance for generating general search terms..."></textarea>
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label>Specific Terms Count</label>
-                    <input type="number" id="si-specific-count" value="50">
-                </div>
-                <div class="form-group">
-                    <label>General Terms Count</label>
-                    <input type="number" id="si-general-count" value="50">
-                </div>
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label>Min Price (CHF)</label>
-                    <input type="number" id="si-min-price" placeholder="0">
-                </div>
-                <div class="form-group">
-                    <label>Max Price (CHF)</label>
-                    <input type="number" id="si-max-price" placeholder="1000">
-                </div>
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label>Min Profit (CHF)</label>
-                    <input type="number" id="si-min-profit" placeholder="50">
-                </div>
-                <div class="form-group">
-                    <label>Min Value Factor</label>
-                    <input type="number" id="si-min-factor" step="0.1" placeholder="1.5">
-                </div>
-            </div>
-            <div class="form-group">
-                <label>Include</label>
-                <div style="display:flex;gap:20px;flex-wrap:wrap">
-                    <label style="font-size:13px" title="Auction-only listings. Items that are both an auction and a Sofortkauf are always kept, since you can buy them outright.">
-                        <input type="checkbox" id="si-include-auctions" checked> Auctions
-                    </label>
-                    <label style="font-size:13px" title="Listings priced at 0 CHF (Gratis / zu verschenken).">
-                        <input type="checkbox" id="si-include-free"> Free items
-                    </label>
-                </div>
-            </div>
-            <div class="form-group">
-                <label>Evaluation Hint</label>
-                <textarea id="si-eval-hint" placeholder="Extra context for the AI when evaluating listings, e.g. 'This is a desktop GPU, typical new price is 300 CHF. Only items with original packaging are worth full value.'"></textarea>
-            </div>
-            <div class="form-group">
-                <label>Knowledge Base</label>
-                <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">
-                    Long-form reference material (market prices, model lineups, condition guides, brand tiers...).
-                    Prepended to every eval call as a stable prefix, so providers with prefix caching (DeepSeek auto, Anthropic cache_control) bill it at the cheap cache-hit rate after the first call. Paste markdown directly.
-                </div>
-                <textarea id="si-knowledge-base" rows="10" style="font-family:ui-monospace,monospace;font-size:12px" placeholder="# Sewing Machines 101&#10;&#10;## Brand tiers&#10;- Premium: Bernina, Pfaff, Husqvarna Viking...&#10;- Mid: Janome, Brother, Singer Heavy Duty...&#10;&#10;## Typical used prices (CHF)&#10;- Bernina 1008: 400-700&#10;..."></textarea>
-            </div>
-            <div class="form-group">
-                <label>Custom Filters (one per line)</label>
-                <textarea id="si-filters" placeholder="Is this item a standalone GPU? Return true if yes.&#10;Is this a laptop? Return false if it is."></textarea>
-            </div>
-            <div style="display:flex;gap:12px;justify-content:flex-end;margin-top:16px">
-                <button class="btn" onclick="closeModal('search-item-modal')">Cancel</button>
-                <button class="btn btn-primary" onclick="saveSearchItem()">Save</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- AI SEARCH ITEM GENERATOR MODAL -->
-    <div class="modal-overlay" id="ai-generate-modal" style="z-index:110" role="dialog" aria-modal="true" aria-labelledby="ai-gen-title">
-        <div class="modal" style="max-width:640px">
-            <h2 id="ai-gen-title">&#10022; Generate Search Item</h2>
-            <p style="font-size:13px;color:var(--text-dim);margin-bottom:14px">
-                Describe what you want to hunt for. The AI writes the name, platforms, price
-                thresholds, search-term guidance, evaluation hint, custom filters and a full
-                knowledge base. Everything lands in the form for you to review before saving.
-            </p>
-            <div class="form-group">
-                <label>What are you looking for?</label>
-                <textarea id="ai-gen-prompt" rows="5" placeholder="e.g. I want to flip mechanical sewing machines. Mostly interested in Bernina and Pfaff, budget up to 400 CHF, and I only want machines that still work."></textarea>
-            </div>
-            <div id="ai-gen-status" role="status" aria-live="polite" style="font-size:13px;color:var(--text-dim);min-height:20px"></div>
-            <div style="display:flex;gap:12px;justify-content:flex-end;margin-top:16px">
-                <button class="btn" onclick="closeModal('ai-generate-modal')">Cancel</button>
-                <button class="btn btn-primary" id="ai-gen-btn" onclick="runAiGenerate()">Generate</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- PROMPT EDIT MODAL -->
-    <div class="modal-overlay" id="prompt-modal" role="dialog" aria-modal="true" aria-labelledby="prompt-modal-title">
-        <div class="modal" style="max-width:700px">
-            <h2 id="prompt-modal-title">Edit Prompt</h2>
-            <input type="hidden" id="pr-edit-id">
-            <div class="form-group">
-                <label>Description</label>
-                <input type="text" id="pr-description">
-            </div>
-            <div class="form-group">
-                <label>System Prompt</label>
-                <textarea id="pr-system" style="min-height:100px"></textarea>
-            </div>
-            <div class="form-group">
-                <label>User Prompt Template (Jinja2)</label>
-                <textarea id="pr-template" style="min-height:160px;font-family:Consolas,Monaco,monospace;font-size:12px"></textarea>
-            </div>
-            <div style="display:flex;gap:12px;justify-content:flex-end;margin-top:16px">
-                <button class="btn" onclick="closeModal('prompt-modal')">Cancel</button>
-                <button class="btn" onclick="testPrompt()">Test</button>
-                <button class="btn btn-primary" onclick="savePrompt()">Save</button>
-            </div>
-            <div id="prompt-test-result" style="margin-top:16px;display:none" class="card">
-                <h3 style="font-size:14px;margin-bottom:8px">Test Result</h3>
-                <pre style="font-size:12px;white-space:pre-wrap;color:var(--text-dim)" id="prompt-test-output"></pre>
-            </div>
-        </div>
-    </div>
-
-
-<!-- Load order matters: core defines shared globals, main.js boots the
-     page and must come last. These are classic scripts, not modules --
-     the inline onclick handlers in the markup need global functions. -->
 <script src="/static/js/core.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/utils.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/theme.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/charts.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/analytics.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/listings.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/search-items.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/prompts.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/schedule.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/rail.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/deals.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/hunts.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/engine.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/settings.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/products.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/logs.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/main.js?v=__STATIC_VERSION__"></script>
 </body>
 </html>

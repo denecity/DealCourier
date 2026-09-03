@@ -24,6 +24,7 @@ ALL_PLATFORMS = ["tutti", "ricardo", "anibis"]
 ENABLED_SHOPS_KEY = "enabled_shops"
 SCRAPE_INTERVAL_KEY = "scrape_interval_minutes"
 SCHEDULE_PAUSED_KEY = "schedule_paused"
+DEAL_FILTERS_KEY = "deal_filters"
 
 
 def _get(key: str) -> str | None:
@@ -109,3 +110,32 @@ def get_schedule_paused() -> bool:
 
 def set_schedule_paused(paused: bool) -> None:
     _set(SCHEDULE_PAUSED_KEY, "1" if paused else "0")
+
+
+# ─── Deal filters ──────────────────────────────────────────
+
+def get_deal_filters() -> dict | None:
+    """The Deals screen's filter state, or None when never saved.
+
+    Stored server-side rather than in the browser because the dashboard is
+    reached from more than one origin -- the LAN address and the public
+    hostname -- and localStorage does not cross that boundary. Setting up a
+    view on the desktop and finding the defaults on the phone reads as the
+    filters not persisting at all.
+
+    Opaque to the server: the shape belongs to the frontend, and validating it
+    here would mean editing Python every time a filter is added.
+    """
+    raw = _get(DEAL_FILTERS_KEY)
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"Corrupt {DEAL_FILTERS_KEY} setting, ignoring it")
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def set_deal_filters(filters: dict) -> None:
+    _set(DEAL_FILTERS_KEY, json.dumps(filters))

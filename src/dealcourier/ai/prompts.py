@@ -134,6 +134,10 @@ DEFAULT_PROMPTS = [
             "models and real numbers, not placeholders. Aim for 400-900 words.\n"
             "- Pick platforms that actually carry the category: tutti (broad "
             "classifieds), ricardo (auctions plus buy-now), anibis (classifieds).\n"
+            "- max_distance_km: how far the user would realistically travel to "
+            "collect this. Set it by WEIGHT and BULK, not by price: a sewing "
+            "machine, an air conditioner or furniture is worth at most ~50km, "
+            "a laptop or a GPU ships fine so leave it null. null = no limit.\n"
             "- include_auctions: true unless the category is one where bidding is "
             "pointless or the user clearly wants buy-now only. Listings that are "
             "both an auction and a buy-now always count as buyable.\n"
@@ -165,6 +169,7 @@ DEFAULT_PROMPTS = [
             '  "max_price": <int CHF or null>,\n'
             '  "min_profit": <int CHF or null>,\n'
             '  "min_value_factor": <float, e.g. 1.8, or null>,\n'
+            '  "max_distance_km": <int km for heavy/bulky items, else null>,\n'
             '  "include_auctions": <true|false>,\n'
             '  "include_free": <true|false>,\n'
             '  "eval_hint": "<a few sentences telling the evaluator how to price '
@@ -187,6 +192,7 @@ DEFAULT_PROMPTS = [
                 "max_price": {"type": ["integer", "null"]},
                 "min_profit": {"type": ["integer", "null"]},
                 "min_value_factor": {"type": ["number", "null"]},
+                "max_distance_km": {"type": ["number", "null"]},
                 "include_auctions": {"type": "boolean"},
                 "include_free": {"type": "boolean"},
                 "eval_hint": {"type": "string"},

@@ -76,44 +76,23 @@ platform_time_budget_minutes: 20.0 # roughly how long one platform may spend on 
                                    # search item. Decides how many search terms get
                                    # sampled from the pool; the most effective terms
                                    # are picked first. 0 = query the whole pool.
-# ─── Search-term scoring ──────────────────────────────────
-# The bandit that decides which of the generated search terms are worth querying.
-# Over-pruning is the expensive mistake and an invisible one: a term that stops
-# being queried can never prove itself again.
-term_decay: 0.9                    # how much of a term's history survives each run
-                                   # (0.9 ≈ a half-life of 7 runs)
-term_min_observations: 3           # runs before a term stops being force-included
-                                   # and starts being sampled on its score
-term_exploration_share: 0.10       # share of every run reserved for re-testing the
-                                   # least recently used terms
-term_tail_min_yield: 0.02          # stop querying once the remaining terms are expected
-                                   # to turn up fewer than this many relevant listings
-                                   # between them. 0 = always query the full budget.
-term_min_runs_before_trimming: 25  # ...but only once a term has this many runs behind
-                                   # it. On a settled hunt a good term reads zero for
-                                   # many runs in a row, so a low value here prunes
-                                   # nearly the whole pool.
-
 # ─── Scraper: Tutti ──────────────────────────────────────
 tutti_delay_seconds: 2.0           # seconds between requests
-tutti_max_terms: 0                 # max search terms to use (0 = no limit)
 
 # ─── Scraper: Ricardo ──────────────────────────────────────
 ricardo_delay_seconds: 30.0       # seconds between requests (aggressive rate limiting)
-ricardo_max_terms: 0               # max search terms to use (0 = no limit)
-ricardo_auction_min_hours: 12.0    # skip auctions ending sooner than this many hours
-                                   # (long-running auctions are always registered;
-                                   #  0 = keep even auctions ending in minutes)
+ricardo_auction_max_hours: 72.0    # skip auctions ending further out than this. A lot
+                                   # closing in three weeks is not actionable now, and
+                                   # its price is a current bid that will have moved.
+                                   # 0 = keep auctions however far out they end.
 
 # ─── Scraper: Anibis ──────────────────────────────────────
 anibis_delay_seconds: 2.0          # seconds between requests
-anibis_max_terms: 0                # max search terms to use (0 = no limit)
 
 # ─── Notifications ──────────────────────────────────────
 # DealCourier notifies via a Discord webhook. Create one in Discord:
 #   channel settings -> Integrations -> Webhooks -> New Webhook -> Copy URL.
+# Everything that passes a hunt's filters is notified -- set the thresholds on
+# the hunt itself, not here.
 discord_enabled: false             # master switch for Discord notifications
-discord_min_value_factor: 0.0      # only notify if value_factor >= this (0 = no filter)
-discord_min_profit: 0             # only notify if profit >= this CHF (0 = no filter)
-discord_max_distance_km: 0.0       # only notify if distance <= this km (0 = no filter)
 

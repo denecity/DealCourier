@@ -9,6 +9,7 @@ from dealcourier.db.engine import get_session
 from dealcourier.db.models import SearchItem, SearchTermStat
 from dealcourier.scheduler import term_scoring
 from dealcourier.timeutil import utc_now
+from dealcourier.web import generation_jobs
 
 router = APIRouter(tags=["search-items"])
 
@@ -25,11 +26,19 @@ class SearchItemCreate(BaseModel):
     max_price: int | None = None
     min_profit: int | None = None
     min_value_factor: float | None = None
+    max_distance_km: float | None = None
     include_auctions: bool = True
     include_free: bool = False
     eval_hint: str | None = None
     knowledge_base: str | None = None
     custom_filters: list[str] | None = None
+    # Search-term scoring, per hunt. None means "use the shipped default",
+    # so a slider the user never touched stays inherited rather than pinned.
+    term_decay: float | None = None
+    term_min_observations: int | None = None
+    term_exploration_share: float | None = None
+    term_tail_min_yield: float | None = None
+    term_min_runs_before_trimming: int | None = None
 
 
 class SearchItemUpdate(BaseModel):
@@ -44,11 +53,19 @@ class SearchItemUpdate(BaseModel):
     max_price: int | None = None
     min_profit: int | None = None
     min_value_factor: float | None = None
+    max_distance_km: float | None = None
     include_auctions: bool | None = None
     include_free: bool | None = None
     eval_hint: str | None = None
     knowledge_base: str | None = None
     custom_filters: list[str] | None = None
+    # Search-term scoring, per hunt. None means "use the shipped default",
+    # so a slider the user never touched stays inherited rather than pinned.
+    term_decay: float | None = None
+    term_min_observations: int | None = None
+    term_exploration_share: float | None = None
+    term_tail_min_yield: float | None = None
+    term_min_runs_before_trimming: int | None = None
 
 
 @router.get("/search-items")
@@ -79,11 +96,17 @@ def create_search_item(data: SearchItemCreate):
             max_price=data.max_price,
             min_profit=data.min_profit,
             min_value_factor=data.min_value_factor,
+            max_distance_km=data.max_distance_km,
             include_auctions=data.include_auctions,
             include_free=data.include_free,
             eval_hint=data.eval_hint,
             knowledge_base=data.knowledge_base,
             custom_filters=data.custom_filters,
+            term_decay=data.term_decay,
+            term_min_observations=data.term_min_observations,
+            term_exploration_share=data.term_exploration_share,
+            term_tail_min_yield=data.term_tail_min_yield,
+            term_min_runs_before_trimming=data.term_min_runs_before_trimming,
             created_at=utc_now(),
             updated_at=utc_now(),
         )
@@ -212,25 +235,42 @@ class SearchItemGenerate(BaseModel):
     prompt: str
 
 
+def _create_from_draft(draft: dict) -> dict:
+    """Persist a generated draft as a real hunt.
+
+    Routed through SearchItemCreate so a generated hunt is validated and
+    defaulted exactly like a hand-made one -- and so a field the generator
+    starts emitting is rejected loudly here rather than silently dropped.
+    """
+    return create_search_item(SearchItemCreate(**draft))
+
+
 @router.post("/search-items/generate")
 def generate_search_item(data: SearchItemGenerate):
-    """Draft a full search item config from a free-text request.
+    """Start drafting a hunt from a free-text request.
 
-    Returns the proposed fields for review in the UI. Nothing is persisted --
-    the user edits the prefilled form and saves it like any other item.
+    Returns immediately with a job to poll; see `generation_jobs` for why this
+    cannot be a synchronous call. The hunt is created by the job itself, so a
+    closed tab no longer loses two minutes of work.
     """
     request = (data.prompt or "").strip()
     if not request:
         return {"error": "Prompt is empty"}
 
-    try:
-        draft = generate_search_item_draft(request)
-    except Exception as e:
-        return {"error": str(e)}
+    return generation_jobs.start(
+        request, persist=_create_from_draft, draft=generate_search_item_draft
+    )
 
-    if draft is None:
-        return {"error": "AI generation failed. Check the logs and your API key."}
-    return {"draft": draft}
+
+@router.get("/search-items/generate")
+def list_generation_jobs():
+    """In-flight and recently finished drafts, so a reload restores the row."""
+    return {"jobs": generation_jobs.all_jobs()}
+
+
+@router.delete("/search-items/generate/{job_id}")
+def dismiss_generation_job(job_id: str):
+    return {"dismissed": generation_jobs.dismiss(job_id)}
 
 
 @router.put("/search-items/{item_id}")
@@ -286,7 +326,25 @@ def regenerate_terms(item_id: int):
 
 
 def _item_to_dict(item: SearchItem) -> dict:
+    # Both the stored value (None = inherited) and what the sampler will
+    # actually use, so a slider can render the effective number while still
+    # knowing the user never pinned it.
+    effective = term_scoring.tuning(item)
     return {
+        "term_tuning": {
+            "term_decay": item.term_decay,
+            "term_min_observations": item.term_min_observations,
+            "term_exploration_share": item.term_exploration_share,
+            "term_tail_min_yield": item.term_tail_min_yield,
+            "term_min_runs_before_trimming": item.term_min_runs_before_trimming,
+        },
+        "term_tuning_effective": {
+            "term_decay": effective.decay,
+            "term_min_observations": effective.min_observations,
+            "term_exploration_share": effective.exploration_share,
+            "term_tail_min_yield": effective.tail_min_yield,
+            "term_min_runs_before_trimming": effective.min_runs_before_trimming,
+        },
         "id": item.id,
         "name": item.name,
         "enabled": item.enabled,
@@ -301,6 +359,7 @@ def _item_to_dict(item: SearchItem) -> dict:
         "max_price": item.max_price,
         "min_profit": item.min_profit,
         "min_value_factor": item.min_value_factor,
+        "max_distance_km": item.max_distance_km,
         "include_auctions": bool(item.include_auctions),
         "include_free": bool(item.include_free),
         "eval_hint": item.eval_hint,

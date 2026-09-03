@@ -60,20 +60,28 @@ class Tuning:
     optimistic_score: float = 1.0
 
 
-def tuning() -> Tuning:
-    """Current tuning from config, falling back to the dataclass defaults."""
-    from dealcourier.config import get_config
+def tuning(search_item=None) -> Tuning:
+    """This hunt's tuning, falling back per field to the shipped defaults.
 
-    cfg = get_config()
+    Per hunt rather than global: a value that keeps a narrow hunt's pool alive
+    will strip a broad one, and vice versa. Any column left NULL inherits the
+    default, so a slider nobody has touched behaves exactly as before.
+    """
     defaults = Tuning()
+    if search_item is None:
+        return defaults
+
+    def pick(attr, fallback):
+        value = getattr(search_item, attr, None)
+        return fallback if value is None else value
+
     return Tuning(
-        decay=getattr(cfg, "term_decay", defaults.decay),
-        min_observations=getattr(cfg, "term_min_observations", defaults.min_observations),
-        exploration_share=getattr(cfg, "term_exploration_share",
-                                  defaults.exploration_share),
-        tail_min_yield=getattr(cfg, "term_tail_min_yield", defaults.tail_min_yield),
-        min_runs_before_trimming=getattr(cfg, "term_min_runs_before_trimming",
-                                         defaults.min_runs_before_trimming),
+        decay=pick("term_decay", defaults.decay),
+        min_observations=pick("term_min_observations", defaults.min_observations),
+        exploration_share=pick("term_exploration_share", defaults.exploration_share),
+        tail_min_yield=pick("term_tail_min_yield", defaults.tail_min_yield),
+        min_runs_before_trimming=pick("term_min_runs_before_trimming",
+                                      defaults.min_runs_before_trimming),
     )
 
 # Back-compat aliases onto the Tuning defaults. Everything that varies is read

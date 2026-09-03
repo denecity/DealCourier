@@ -11,13 +11,14 @@ from dealcourier.timeutil import utc_now
 
 def item(**kw):
     defaults = dict(name="x", include_auctions=True, include_free=False,
-                    min_price=None, max_price=None)
+                    min_price=None, max_price=None, max_distance_km=None)
     return SearchItem(**{**defaults, **kw})
 
 
 def listing(**kw):
     defaults = dict(platform="ricardo", platform_id="1", title="t", price=100,
-                    url="u", auction_end_at=None, has_buy_now=True)
+                    url="u", auction_end_at=None, has_buy_now=True,
+                    distance_km=None)
     return Listing(**{**defaults, **kw})
 
 
@@ -134,3 +135,43 @@ def test_a_listing_with_a_search_item_keeps_its_verdict(db, search_item):
         assert kept.relevance_reason == "GPU"
     finally:
         session.close()
+
+
+# ─── Max distance: a pass requirement, not a preference ──────────────────
+
+def test_listings_beyond_the_radius_are_rejected():
+    """For anything heavy a listing three cantons away is not a deal at any
+    price, so this gates passing rather than just notification."""
+    hunt = item(max_distance_km=50)
+    assert _prefilter_hard(listing(distance_km=12.0), hunt)[0] is True
+    assert _prefilter_hard(listing(distance_km=50.0), hunt)[0] is True
+
+    ok, reason = _prefilter_hard(listing(distance_km=180.0), hunt)
+    assert ok is False and "beyond max_distance_km" in reason
+
+
+def test_an_unknown_distance_does_not_qualify():
+    """Strict about unknowns, like every other bound: you asked for "within
+    50km" and an unresolvable location is not known to qualify. Costs almost
+    nothing -- distance resolves for 99.9% of real listings."""
+    ok, reason = _prefilter_hard(listing(distance_km=None), item(max_distance_km=50))
+    assert ok is False and "unknown" in reason
+
+
+def test_no_radius_means_no_distance_check():
+    """Most hunts are for things that ship. Both unset and 0 mean no limit."""
+    for hunt in (item(), item(max_distance_km=0)):
+        assert _prefilter_hard(listing(distance_km=900.0), hunt)[0] is True
+        assert _prefilter_hard(listing(distance_km=None), hunt)[0] is True
+
+
+def test_the_radius_is_checked_before_the_model_is_called():
+    """The whole point of putting it in the prefilter: distance is known at
+    scrape time, and on a real hunt 54% of listings are beyond 100km. Paying
+    to evaluate those is the single largest avoidable cost."""
+    import inspect
+
+    from dealcourier.ai import evaluator
+    source = inspect.getsource(evaluator._prefilter_hard)
+    assert "max_distance_km" in source, \
+        "distance moved out of the prefilter — it would cost a model call per listing"

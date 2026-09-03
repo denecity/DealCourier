@@ -31,8 +31,7 @@ class RicardoScraper(BaseScraper):
         cfg = get_config()
         self.timeout = timeout
         self.delay = cfg.ricardo_delay_seconds
-        self.max_terms = cfg.ricardo_max_terms
-        self.auction_min_hours = cfg.ricardo_auction_min_hours
+        self.auction_max_hours = cfg.ricardo_auction_max_hours
         self._client = httpx.Client(
             timeout=timeout,
             headers={
@@ -69,16 +68,16 @@ class RicardoScraper(BaseScraper):
             return []
 
         results = []
-        stats = {"ending_too_soon": 0}
+        stats = {"ending_too_far_out": 0}
         for article in articles:
             listing = self._parse_article(article, stats)
             if listing is not None:
                 results.append(listing)
 
-        if stats["ending_too_soon"]:
+        if stats["ending_too_far_out"]:
             logger.info(
-                f"Ricardo '{term}': skipped {stats['ending_too_soon']} auctions "
-                f"ending within {self.auction_min_hours}h"
+                f"Ricardo '{term}': skipped {stats['ending_too_far_out']} auctions "
+                f"ending later than {self.auction_max_hours}h out"
             )
 
         return results
@@ -122,8 +121,8 @@ class RicardoScraper(BaseScraper):
                         return None
                     now = datetime.now(timezone.utc)
                     hours_left = (parsed_end - now).total_seconds() / 3600
-                    if hours_left < self.auction_min_hours:
-                        stats["ending_too_soon"] += 1
+                    if self.auction_max_hours and hours_left > self.auction_max_hours:
+                        stats["ending_too_far_out"] += 1
                         return None
 
                 if parsed_end is not None:

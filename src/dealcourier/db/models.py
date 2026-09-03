@@ -80,6 +80,15 @@ class Listing(Base):
 
     # Outcome
     passed_filters: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Triage, by a human. Two booleans rather than one tri-state because they
+    # are not opposites: dismissing something already shortlisted is a real
+    # sequence, and "neither" is where everything starts.
+    shortlisted: Mapped[bool] = mapped_column(Boolean, default=False)
+    shortlisted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # When, not just whether: a listing the model filtered out and one you threw
+    # out yourself are different things, and the Deals verdict filter treats
+    # "dismissed" as its own state.
+    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
     notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
@@ -109,6 +118,12 @@ class SearchItem(Base):
     max_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
     min_profit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     min_value_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # A pass requirement, not a preference: for anything heavy a listing three
+    # cantons away is not a deal at any price. Checked in the prefilter, before
+    # the model is called, because distance is known at scrape time -- on a
+    # real hunt 54% of listings are beyond 100km, so this is the single
+    # cheapest way to stop paying to evaluate them.
+    max_distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     # Hybrid listings (auction + Sofortkauf) count as buyable, so they survive
     # include_auctions=False -- only pure auctions are dropped.
     include_auctions: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -116,6 +131,23 @@ class SearchItem(Base):
     eval_hint: Mapped[str | None] = mapped_column(Text, nullable=True)
     knowledge_base: Mapped[str | None] = mapped_column(Text, nullable=True)
     custom_filters: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+    # ─── Search-term scoring, per hunt ──────────────────────────
+    # These live here rather than in config because the right values depend
+    # entirely on how much a *particular* hunt finds, and that varies by an
+    # order of magnitude between a narrow hunt and a broad one. A global
+    # setting tuned for one is wrong for the other.
+    #
+    # NULL means "use the shipped default" (scheduler/term_scoring.Tuning), so
+    # a slider left untouched reads the default and existing hunts keep working.
+    term_decay: Mapped[float | None] = mapped_column(Float, nullable=True)
+    term_min_observations: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    term_exploration_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    term_tail_min_yield: Mapped[float | None] = mapped_column(Float, nullable=True)
+    term_min_runs_before_trimming: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+
     # Route this hunt's alerts to its own Discord channel. NULL (the default)
     # falls back to the global webhook, so an existing setup keeps working and
     # only hunts you deliberately split get their own channel.

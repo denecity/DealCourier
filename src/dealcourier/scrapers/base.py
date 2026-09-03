@@ -44,9 +44,11 @@ class BaseScraper(ABC):
 
     platform: str = ""
     timeout: int = 30
-    # Every scraper sets these from its own per-shop config keys in __init__.
+    # Set by each scraper from its own per-shop config key in __init__. How
+    # many terms a marketplace gets is decided entirely by the time budget in
+    # the scheduler -- a separate cap was a second, redundant answer to the
+    # same question and is gone.
     delay: float = 1.0
-    max_terms: int = 0  # 0 = no limit
 
     # Recognised as "free" by the shared price parser. Free listings are
     # scraped and stored; whether they survive is a per-search-item choice
@@ -105,17 +107,10 @@ class BaseScraper(ABC):
         seen_ids: set[str] = set()
         results: list[RawListing] = []
 
-        effective_terms = terms
-        if self.max_terms > 0 and len(terms) > self.max_terms:
-            effective_terms = terms[:self.max_terms]
-            logger.info(
-                f"{self.platform}: capped to {self.max_terms}/{len(terms)} terms"
-            )
-
-        total = len(effective_terms)
+        total = len(terms)
         counter_width = len(str(total))
 
-        for i, term in enumerate(effective_terms):
+        for i, term in enumerate(terms):
             fresh: list[RawListing] = []
             found = 0
             failure = None

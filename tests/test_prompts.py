@@ -15,7 +15,17 @@ import pytest
 from dealcourier.ai.prompts import DEFAULT_PROMPTS, get_default_prompt
 
 # Set once when a hunt is created, never something the AI should decide.
-NOT_AI_GENERATED = {"enabled"}
+# The term_* knobs tune the sampler against a hunt's *measured* yield, which
+# does not exist yet when the hunt is being written -- they inherit defaults
+# and are adjusted later from the hunt's own settings.
+NOT_AI_GENERATED = {
+    "enabled",
+    "term_decay",
+    "term_min_observations",
+    "term_exploration_share",
+    "term_tail_min_yield",
+    "term_min_runs_before_trimming",
+}
 
 
 def prompt(name):

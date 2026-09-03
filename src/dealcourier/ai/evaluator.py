@@ -224,6 +224,20 @@ def _prefilter_hard(listing: Listing, search_item: SearchItem) -> tuple[bool, st
             f"price {listing.price} CHF above max_price "
             f"{search_item.max_price} CHF"
         )
+
+    if search_item.max_distance_km is not None and search_item.max_distance_km > 0:
+        # Strict about unknowns, like every other bound here: you asked for
+        # "within N km", and a listing whose location could not be resolved is
+        # not known to qualify. Costs almost nothing -- distance resolves for
+        # 99.9% of listings.
+        if listing.distance_km is None:
+            return False, "distance unknown and max_distance_km is set"
+        if listing.distance_km > search_item.max_distance_km:
+            return False, (
+                f"distance {listing.distance_km:.0f} km beyond max_distance_km "
+                f"{search_item.max_distance_km:.0f} km"
+            )
+
     return True, None
 
 

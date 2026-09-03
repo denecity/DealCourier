@@ -230,7 +230,7 @@ def test_the_countdown_is_positive_and_close_to_the_interval(db):
 
 def test_progress_is_empty_when_nothing_is_running():
     from dealcourier.scheduler import progress
-    progress.finish_run()
+    progress.finish_cycle()
     assert progress.snapshot() is None
 
 
@@ -240,7 +240,7 @@ def test_progress_weights_platforms_by_term_count():
     all the remaining wall-clock is."""
     from dealcourier.scheduler import progress
 
-    progress.start_run("Portable AC units")
+    progress.start_cycle(["Portable AC units"])
     progress.start_platform("tutti", 61)
     progress.start_platform("ricardo", 37)
     for _ in range(61):
@@ -259,7 +259,7 @@ def test_progress_weights_platforms_by_term_count():
         assert by_platform["tutti"]["finished"] is True
         assert by_platform["ricardo"]["finished"] is False
     finally:
-        progress.finish_run()
+        progress.finish_cycle()
 
 
 def test_progress_survives_updates_for_an_unknown_platform():
@@ -267,30 +267,43 @@ def test_progress_survives_updates_for_an_unknown_platform():
     must not raise into the scrape loop."""
     from dealcourier.scheduler import progress
 
-    progress.finish_run()
+    progress.finish_cycle()
     progress.advance("tutti", 1, 1)         # no active run
     progress.finish_platform("tutti")
 
-    progress.start_run("x")
+    progress.start_cycle(["x"])
     try:
         progress.advance("never-started", 1, 1)
         assert progress.snapshot()["terms_total"] == 0
     finally:
-        progress.finish_run()
+        progress.finish_cycle()
 
 
-def test_progress_is_cleared_between_search_items():
-    """With several hunts the next starts immediately; leaving the previous
-    item's progress up would misreport which one is running."""
+def test_progress_is_cleared_between_cycles():
+    """A finished cycle must not leave its marketplace bars on screen for the
+    next one."""
     from dealcourier.scheduler import progress
 
-    progress.start_run("first")
+    progress.start_cycle(["first"])
     progress.start_platform("tutti", 10)
     progress.advance("tutti", 1, 1)
-    progress.start_run("second")
+    progress.start_cycle(["second"])
     try:
         snap = progress.snapshot()
-        assert snap["search_item"] == "second"
+        assert snap["hunts"] == ["second"]
         assert snap["platforms"] == []
     finally:
-        progress.finish_run()
+        progress.finish_cycle()
+
+
+def test_progress_names_every_hunt_in_flight():
+    """Marketplace workers are shared, so several hunts run at once and there
+    is no single "current" one to name."""
+    from dealcourier.scheduler import progress
+
+    progress.start_cycle(["Portable AC units", "Sewing machines"])
+    try:
+        snap = progress.snapshot()
+        assert snap["hunts"] == ["Portable AC units", "Sewing machines"]
+    finally:
+        progress.finish_cycle()

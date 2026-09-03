@@ -197,6 +197,23 @@ def _opt_float(value) -> float | None:
         return None
 
 
+def _opt_bool(value, default: bool) -> bool:
+    """Parse a flag, falling back to `default` for anything unrecognised.
+
+    Never returns None: these map onto non-nullable columns, so a model that
+    answers "yes" instead of true must not blank the field.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "yes", "1"):
+            return True
+        if lowered in ("false", "no", "0"):
+            return False
+    return default
+
+
 def _normalize_search_item_draft(data: dict, request: str) -> dict:
     """Coerce a raw AI response into the SearchItem field shape.
 
@@ -232,6 +249,12 @@ def _normalize_search_item_draft(data: dict, request: str) -> dict:
         "max_price": _opt_int(data.get("max_price")),
         "min_profit": _opt_int(data.get("min_profit")),
         "min_value_factor": _opt_float(data.get("min_value_factor")),
+        # The prompt asks for these three and the model reasons about them --
+        # dropping them here meant a hunt for a 40kg air conditioner was
+        # generated with no distance limit at all.
+        "max_distance_km": _opt_float(data.get("max_distance_km")),
+        "include_auctions": _opt_bool(data.get("include_auctions"), True),
+        "include_free": _opt_bool(data.get("include_free"), False),
         "eval_hint": _clean_str(data.get("eval_hint")),
         "knowledge_base": _clean_str(data.get("knowledge_base")),
         "custom_filters": filters or None,
