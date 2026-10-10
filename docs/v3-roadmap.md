@@ -8,7 +8,7 @@ section, and only the §2-§8 parts that stage names.
 
 | Stage | | Status |
 |---|---|---|
-| 0 | Baseline | ☐ |
+| 0 | Baseline | ☑ |
 | 1 | Users and ownership | ☐ |
 | 2 | Connector base | ☐ |
 | 3 | Shared listings, intake, hunt tables | ☐ |
@@ -363,6 +363,11 @@ scope**, **done when**. Rough `src` deltas are guidance for directive 1.
 - **Build:** commit the current tree as v1.2 (tag `v1.2`); create branch `v3`;
   back up `data/dealcourier.db` to `data/backups/`.
 - **Done when:** clean tree on `v3`, tag exists, backup exists.
+- **Hand-off (2026-10-10):** tag `v1.2` = commit `c703baa` on `main` (adds this
+  roadmap and syncs `uv.lock` to 1.2.1); branch `v3` created from it. DB backed up
+  with SQLite's online backup API (app was running) to
+  `data/backups/dealcourier-v1.2-20261010.db`: integrity ok, 28,767 listings.
+  Baseline: `uv run pytest` green (419 tests); `src` = 15,202 non-blank lines (py/js/css/html).
 
 ### Stage 1: Users and ownership (≈ +150)
 - **Read:** §2 D1-D2, §3 (`users`, `places`); `web/auth.py`, `mcp_server.py`, `web/mcp_mount.py`, `db/models.py`.
