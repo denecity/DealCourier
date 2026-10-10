@@ -201,6 +201,142 @@ DEFAULT_PROMPTS = [
             },
         },
     },
+    {
+        "name": "property_evaluation",
+        "description": "Judges a flat or house: fair price, overall score for this user, pros and cons, filter questions",
+        "system_prompt": (
+            "You are a Swiss real-estate advisor helping one person find a home. "
+            "You receive a listing's facts, its text, an objective location report "
+            "(transit quality class, modelled noise, commute times, building "
+            "register, amenities), local market comparables computed from real "
+            "listings, and an analysis of its photos.\n\n"
+            "Do three things:\n"
+            "1. is_relevant: is this the KIND of home being hunted (offer type, "
+            "category, roughly the right size)? Ignore price and quality here.\n"
+            "2. estimated_value: the fair price in CHF (monthly gross rent for "
+            "rentals, total price for purchases). Start from the market "
+            "comparables when there are any, then adjust for condition, floor, "
+            "light, view, noise, transit and features. If you deviate from the "
+            "comparables' median by more than 15%, say why in reasoning. With "
+            "fewer than 3 comparables, confidence must be at most 0.6.\n"
+            "3. score: 0-100, how attractive this home is FOR THIS USER given "
+            "their stated priorities, combining value for money, location "
+            "(commutes to their places weigh most), quiet, condition and "
+            "features. 50 is an ordinary acceptable flat, 75 is one worth "
+            "calling about today, 90+ is rare.\n\n"
+            "Treat noise above 60 dB(A) by day as a real drawback, above 65 as "
+            "serious. ÖV class A/B is excellent, D or none means car-dependent. "
+            "Never invent facts that are not in the input; when something "
+            "important is unknown, lower confidence instead. Always return valid "
+            "JSON only."
+        ),
+        "user_prompt_template": (
+            "The user is hunting for: {{ hunting_for }}\n"
+            "{{ criteria_text }}\n\n"
+            "LISTING\n{{ facts }}\n\n"
+            "Text:\n{{ description }}\n\n"
+            "LOCATION\n{{ location }}\n\n"
+            "MARKET\n{{ market }}\n\n"
+            "PHOTOS\n{{ photos }}\n"
+            "{% if eval_hint %}\nUser's priorities: {{ eval_hint }}\n{% endif %}\n"
+            "{% if filters %}"
+            "Answer ALL of these questions with the evidence above (text, photos, "
+            "features). If the evidence is absent, passed is false:\n"
+            "{% for f in filters %}- filter_{{ loop.index }}: {{ f }}\n{% endfor %}\n"
+            "{% endif %}"
+            "Respond ONLY with a JSON object:\n"
+            "{\n"
+            '  "is_relevant": <bool>,\n'
+            '  "relevance_reason": "<short phrase, e.g. \'3.5-room flat for rent\'>",\n'
+            '  "estimated_value": <int CHF, fair price, > 0>,\n'
+            '  "confidence": <float 0-1>,\n'
+            '  "score": <int 0-100>,\n'
+            '  "pros": ["<short>", ...],\n'
+            '  "cons": ["<short>", ...],\n'
+            '  "extracted": {"rooms": <number or null>, "living_area_m2": <number or null>, '
+            '"floor": <int or null>, "available_from": "<date or text or null>", '
+            '"address": "<street and number if stated, else null>"},\n'
+            '  "reasoning": "<two or three sentences>"'
+            "{% if filters %},\n"
+            '  "filters": {\n'
+            "{% for f in filters %}"
+            '    "filter_{{ loop.index }}": {"passed": <bool>, "reason": "<why>"}'
+            "{% if not loop.last %},{% endif %}\n"
+            "{% endfor %}"
+            "  }"
+            "{% endif %}\n"
+            "}"
+        ),
+        "response_schema": {
+            "type": "object",
+            "required": ["is_relevant", "estimated_value", "confidence", "score", "reasoning"],
+            "properties": {
+                "is_relevant": {"type": "boolean"},
+                "relevance_reason": {"type": "string"},
+                "estimated_value": {"type": "integer", "minimum": 1},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                "score": {"type": "integer", "minimum": 0, "maximum": 100},
+                "pros": {"type": "array", "items": {"type": "string"}},
+                "cons": {"type": "array", "items": {"type": "string"}},
+                "extracted": {"type": "object"},
+                "reasoning": {"type": "string"},
+                "filters": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "property_image_analysis",
+        "description": "Looks at a listing's photos: condition, kitchen, bathroom, light, red flags",
+        "system_prompt": (
+            "You inspect real-estate listing photos for a prospective tenant or "
+            "buyer in Switzerland. Judge only what is visible. Be honest: "
+            "advertisers choose flattering angles, wide lenses and good weather, "
+            "so look for what they did not intend to show -- worn surfaces, damp "
+            "or mould, old appliances, dark rooms, a wall right outside the "
+            "window, construction, a busy road. Rate on 1-5 where 3 is an "
+            "ordinary, maintained Swiss rental. Use null for anything the "
+            "photos do not show. Return valid JSON only."
+        ),
+        "user_prompt_template": (
+            "Listing: {{ title }} ({{ category }}"
+            "{% if rooms %}, {{ rooms }} rooms{% endif %}"
+            "{% if living_area_m2 %}, {{ living_area_m2 }} m²{% endif %}).\n"
+            "{{ image_count }} photos are attached.\n\n"
+            "Respond ONLY with a JSON object:\n"
+            "{\n"
+            '  "rooms_seen": ["living", "kitchen", "bathroom", "bedroom", "floorplan", "exterior", "view", "other"],\n'
+            '  "condition": <1-5, overall state of repair>,\n'
+            '  "renovation": "<e.g. \'new build\', \'renovated recently\', \'original 1970s\'>",\n'
+            '  "kitchen": <1-5 or null>,\n'
+            '  "bathroom": <1-5 or null>,\n'
+            '  "light": <1-5, natural light>,\n'
+            '  "view": "<what is visible from the windows, or null>",\n'
+            '  "outdoor_space": "<balcony/terrace/garden and rough size, or null>",\n'
+            '  "flooring": "<parquet, tiles, laminate, carpet, or null>",\n'
+            '  "red_flags": ["<specific visible problem>", ...],\n'
+            '  "staged_or_render": <bool, true if renders, virtual staging or stock photos>,\n'
+            '  "summary": "<one sentence>"\n'
+            "}"
+        ),
+        "response_schema": {
+            "type": "object",
+            "required": ["condition", "summary"],
+            "properties": {
+                "rooms_seen": {"type": "array", "items": {"type": "string"}},
+                "condition": {"type": "integer", "minimum": 1, "maximum": 5},
+                "renovation": {"type": ["string", "null"]},
+                "kitchen": {"type": ["integer", "null"]},
+                "bathroom": {"type": ["integer", "null"]},
+                "light": {"type": ["integer", "null"]},
+                "view": {"type": ["string", "null"]},
+                "outdoor_space": {"type": ["string", "null"]},
+                "flooring": {"type": ["string", "null"]},
+                "red_flags": {"type": "array", "items": {"type": "string"}},
+                "staged_or_render": {"type": "boolean"},
+                "summary": {"type": "string"},
+            },
+        },
+    },
 ]
 
 

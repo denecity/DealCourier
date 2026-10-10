@@ -2,6 +2,8 @@
 
 Automatically scrapes the Swiss marketplaces **tutti.ch**, **ricardo.ch** and **anibis.ch** for items you want, uses an AI model to estimate each listing's fair market value, filters by your rules, and pings you on Discord the moment a good deal appears — so you can be the first to react.
 
+It also hunts for **flats, houses and WG rooms** on **flatfox.ch**, **realadvisor.ch** and tutti.ch, and judges each one on where it is (commute, noise, public transport, building), what it costs per m² against its neighbours, and what its photos show. See [Finding a home](#finding-a-home).
+
 The interface is a self-hosted web dashboard (no cloud, no phone app). You run it on your own machine and open it in a browser.
 
 ```
@@ -16,10 +18,11 @@ The interface is a self-hosted web dashboard (no cloud, no phone app). You run i
 3. [Initial startup (for users)](#initial-startup-for-users)
 4. [Configuration reference](#configuration-reference)
 5. [Setting up a product search](#setting-up-a-product-search)
-6. [The dashboard tabs](#the-dashboard-tabs)
-7. [Project layout](#project-layout)
-8. [Notifications](#notifications)
-9. [Troubleshooting](#troubleshooting)
+6. [Finding a home](#finding-a-home)
+7. [The dashboard tabs](#the-dashboard-tabs)
+8. [Project layout](#project-layout)
+9. [Notifications](#notifications)
+10. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -240,6 +243,30 @@ Nothing is saved automatically. The draft lands in the form for you to review an
 7. **Tune term counts to the marketplace.** Ricardo rate-limits hard, so high term counts make cycles very long. Keep `ricardo_max_terms` low (e.g. `10–20`) or leave `0` and control via the per-item counts.
 
 After saving, click **Regenerate Terms** to preview what the AI came up with, then head to the Schedule tab and hit **Run Scrape**.
+
+---
+
+## Finding a home
+
+**Hunts → New hunt → Home.** A home hunt has no search terms: it is one or more **areas** (a place and a radius), a few bounds (offer type, flat/house/WG room, rooms, price, living area), the **places that matter** to you (work, university — used for commute times), and how strict the judgement is. The full design and the source research are in [docs/real-estate-spec.md](docs/real-estate-spec.md).
+
+**Sources.** Flatfox (public JSON API, exact coordinates, full photo galleries), RealAdvisor (an aggregator that also carries Homegate and ImmoScout24 listings) and tutti's real-estate category (private sublets and WG rooms). Homegate, ImmoScout24, Comparis and Newhome put a bot challenge in front of their pages; DealCourier does not try to get around that, and gets their listings through the two aggregators instead. The same flat seen on two sources is linked and judged once.
+
+**What each listing gets**, cheapest first, so a flat that is too expensive never costs a lookup and one on a motorway never costs a token:
+
+1. Hard bounds from the hunt (price, rooms, area, area radius, temporary/furnished).
+2. A **location report** from free federal and OpenStreetMap services: public-transport quality class (ÖV-Güteklasse A–D), modelled road and rail noise in dB(A) at the building, morning commute to each of your places, nearest stops, the building register entry (year built, storeys, heating) and nearby shops/parks/schools. Your noise, transit-class and commute limits are applied here.
+3. **Local market comparables**: the median CHF/m² of similar listings already collected within 1.5–6 km, and where this one sits against them.
+4. **Photo analysis** (optional): up to six photos sent to a vision model, which rates condition, kitchen, bathroom and light and lists visible red flags. Set `vision_model` (e.g. `google/gemini-2.5-flash` on OpenRouter) to turn it on.
+5. One evaluation call that weighs all of the above with your priorities: fair price, a 0–100 score, pros and cons, and your must-have questions (balcony, lift, …), answered from the attributes, the text and the photos.
+
+A listing passes when it is the right kind of home, its score clears the hunt's minimum and every question passes. Passed homes are alerted on Discord with rent, size, score and the shortest commute.
+
+**The Homes tab** is a triage view like Deals, with a list/map toggle. The map uses swisstopo base maps (grey, colour, aerial) and can overlay road and rail noise, public-transport quality classes, and a price-per-m² layer built from every listing collected. Markers are coloured by score and sized by value. The detail pane shows the photo gallery, the location report with the noise level against the WHO guideline and the Swiss limit, the market position, the photo analysis and a mini-map with your places.
+
+**Config keys:** `flatfox_delay_seconds`, `realadvisor_delay_seconds`, `vision_model`, `image_analysis_max_images`, `geo_lookups_enabled`, `overpass_url` — all editable under **Settings → Real estate**.
+
+**Homegate, ImmoScout24 and Comparis alerts.** All three block scraping, but all send saved-search alert emails. Point them at a dedicated mailbox, enter it under **Settings → Listing alert emails** (for Gmail: an App password, not the account password), switch the `comparis` / `homegate` / `immoscout24` sources on in the hunt, and tick what your alert already filters for (balcony, not ground floor). The mailbox is read every 5 minutes, read-only. Alert listings carry an address, rent, rooms, m² and usually one photo, so they get the full location report and price comparison; a Homegate alert is linked to the full Flatfox copy when one exists. Config: `mail_alert_user`, `mail_alert_password` (or `MAIL_ALERT_PASSWORD`), `mail_alert_imap_host`, `mail_alert_poll_minutes`.
 
 ---
 

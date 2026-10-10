@@ -14,11 +14,12 @@ const MODEL_KEYS = ['default_model', 'terms_model', 'search_item_model'];
 
 async function renderSettings() {
     const el = document.getElementById('settings-root');
-    const [notif, shops, schema, models] = await Promise.all([
+    const [notif, shops, schema, models, mail] = await Promise.all([
         (await fetch(API + '/api/notifications')).json(),
         (await fetch(API + '/api/shops')).json(),
         (await fetch(API + '/api/settings/schema')).json(),
         (await fetch(API + '/api/models')).json(),
+        (await fetch(API + '/api/mail-alerts')).json(),
     ]);
     configSchema = schema;
     modelList = models;
@@ -26,6 +27,7 @@ async function renderSettings() {
     el.innerHTML =
         '<h1 class="screen-title" style="margin-bottom:16px">Settings</h1>'
         + notificationsCard(notif)
+        + mailAlertsCard(mail)
         + marketplacesCard(shops)
         + schema.groups.map(configCard).join('')
         + appearanceCard()
@@ -248,4 +250,99 @@ async function sendTest() {
                                     { method: 'POST' })).json();
     msg.textContent = (data.ok ? '✓ ' : '✕ ') + data.message;
     msg.className = data.ok ? 'muted' : 'diag bad';
+}
+
+// ─── Listing alert emails ──────────────────────────────────
+// Homegate, ImmoScout24 and Comparis block scraping, so their saved-search emails are read
+// from a mailbox instead. The app password is write-only like the webhook.
+
+function mailAlertsCard(m) {
+    const badge = !m.configured ? '<span class="pill">Not set up</span>'
+        : m.last_error ? '<span class="pill bad">Error</span>'
+        : '<span class="pill good">Active</span>';
+    const r = m.last_result || {};
+    const last = m.last_poll_at
+        ? 'Last checked ' + esc(relativeTime(m.last_poll_at))
+          + (m.last_error ? ': ' + esc(m.last_error)
+             : ' · ' + (r.emails || 0) + ' email(s), ' + (r.new || 0) + ' new, '
+               + (r.price_updates || 0) + ' price update(s), ' + (r.skipped || 0) + ' outside every hunt')
+        : (m.configured ? 'Not checked yet.' : '');
+    return '<div class="card" style="margin-top:14px"><div class="row"><h3>Listing alert emails</h3>'
+        + '<span style="margin-left:auto"></span>' + badge + '</div>'
+        + '<p class="hint" style="margin-bottom:12px">Homegate, ImmoScout24 and Comparis block scraping, so DealCourier '
+        + 'reads their search-alert emails from a mailbox instead, every ' + m.poll_minutes + ' minutes. '
+        + 'Read-only: nothing is deleted or marked read. Turn the sources on per hunt.</p>'
+        + '<div class="fields">'
+        + '<div class="field"><label for="set-mail-user">Mailbox</label>'
+        + '<input type="text" id="set-mail-user" autocomplete="off" placeholder="flat.scrape@gmail.com"'
+        + ' value="' + esc(m.user || '') + '" onchange="mailAlertsSave({user: this.value}, \'Mailbox saved.\')"></div>'
+        + '<div class="field"><label for="set-mail-pw">App password</label>'
+        + '<input type="password" id="set-mail-pw" autocomplete="new-password" placeholder="'
+        + (m.configured ? '•••••••• (saved — type to replace)' : 'the 16-character Google app password') + '"'
+        + ' onchange="mailPasswordCommitted(this)">'
+        + '<div class="hint">Gmail: Google Account → Security → App passwords. Stored in config.yaml, '
+        + 'never shown again.</div></div>'
+        + '</div>'
+        + '<div class="row">'
+        + '<button class="btn sm" onclick="mailAlertsTest()">Test connection</button>'
+        + '<button class="btn sm" onclick="mailAlertsPoll()"' + (m.configured ? '' : ' disabled') + '>Check now</button>'
+        + '<span id="mail-msg" class="muted">' + last + '</span>'
+        + '</div></div>';
+}
+
+async function mailAlertsSave(body, label) {
+    settingsStatus('Saving…');
+    try {
+        const res = await (await fetch(API + '/api/mail-alerts', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        })).json();
+        settingsStatus(res.error ? 'Failed: ' + res.error : label, !!res.error);
+        return res;
+    } catch (e) {
+        settingsStatus('Failed: ' + e.message, true);
+    }
+}
+
+// Saved on change, then cleared from the field, like the webhook.
+async function mailPasswordCommitted(input) {
+    const value = input.value.trim();
+    if (!value) return;
+    await mailAlertsSave({ password: value }, 'App password saved.');
+    input.value = '';
+    input.placeholder = '•••••••• (saved — type to replace)';
+}
+
+async function mailAlertsTest() {
+    const msg = document.getElementById('mail-msg');
+    msg.textContent = 'Connecting…';
+    msg.className = 'muted';
+    try {
+        const r = await (await fetch(API + '/api/mail-alerts/test', { method: 'POST' })).json();
+        if (r.ok) {
+            const c = r.alert_emails_last_14_days || {};
+            msg.textContent = 'Connected. Alert emails in the last 14 days: Comparis '
+                + (c.comparis || 0) + ', Homegate ' + (c.homegate || 0) + ', ImmoScout24 ' + (c.immoscout24 || 0) + '.';
+            msg.className = 'm-tutti';
+        } else {
+            msg.textContent = 'Failed: ' + r.error;
+            msg.className = 'diag bad';
+        }
+    } catch (e) {
+        msg.textContent = 'Failed: ' + e.message;
+        msg.className = 'diag bad';
+    }
+}
+
+async function mailAlertsPoll() {
+    const msg = document.getElementById('mail-msg');
+    msg.textContent = 'Checking the mailbox…';
+    try {
+        const r = await (await fetch(API + '/api/mail-alerts/poll', { method: 'POST' })).json();
+        msg.textContent = (r.emails || 0) + ' email(s), ' + (r.listings || 0) + ' listing(s): '
+            + (r.new || 0) + ' new, ' + (r.price_updates || 0) + ' price update(s), '
+            + (r.skipped || 0) + ' outside every hunt.';
+    } catch (e) {
+        msg.textContent = 'Failed: ' + e.message;
+    }
 }

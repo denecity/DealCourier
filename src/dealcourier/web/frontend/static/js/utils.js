@@ -16,6 +16,90 @@ function safeUrl(u) {
     }
 }
 
+// Triage actions shared by Deals and Homes. Unpass is not dismiss: dismissing
+// hides a listing from the queue, unpassing corrects the model's verdict
+// (passed -> not passed) and keeps the listing stored and findable under the
+// "Unpassed" chip, from where Re-pass undoes it.
+const TRIAGE_BODY = {
+    shortlist: { shortlisted: true },
+    unshortlist: { shortlisted: false },
+    dismiss: { dismissed: true },
+    unpass: { unpassed: true },
+    repass: { unpassed: false },
+};
+
+// Undoing something is a correction to the item in front of you, so the
+// selection stays put. Everything else is triage, which is a stream: move on.
+const UNDO_ACTIONS = ['unshortlist', 'repass'];
+
+function shortlistButton(d, handler) {
+    const action = d.shortlisted ? 'unshortlist' : 'shortlist';
+    return '<button class="btn ' + (d.shortlisted ? 'tertiary' : 'primary') + '"'
+        + ' onclick="' + handler + '(' + d.id + ', \'' + action + '\')"'
+        + (d.shortlisted ? ' title="Remove it from the shortlist"' : '') + '>'
+        + (d.shortlisted ? '★ Unshortlist' : 'Shortlist') + '</button>';
+}
+
+function toggleShortlistAction(d) { return d.shortlisted ? 'unshortlist' : 'shortlist'; }
+
+// Copy the server's answer onto the local row, so the queue can decide
+// whether the row still belongs without a refetch.
+function applyTriage(d, res) {
+    if (!d || !res || res.error) return;
+    d.shortlisted = res.shortlisted;
+    d.dismissed = res.dismissed;
+    d.passed_filters = res.passed;
+    d.unpassed = res.unpassed;
+}
+
+// Does a row still belong under the active verdict chips after a triage
+// action? Only the verdicts triage can change are re-checked; the rest are
+// properties of the listing the server already filtered on.
+function matchesVerdicts(d, verdicts) {
+    if (d.dismissed && !verdicts.includes('dismissed')) return false;
+    if (!verdicts.length) return true;
+    return verdicts.some(v =>
+        v === 'passed' ? d.passed_filters
+        : v === 'shortlisted' ? d.shortlisted
+        : v === 'unpassed' ? d.unpassed
+        : v === 'dismissed' ? d.dismissed
+        : v === 'near_miss' ? !d.passed_filters && !d.unpassed
+        : true);
+}
+
+// Run a triage action against `list`, returning [newList, idToSelect].
+async function runTriage(list, id, action, verdicts) {
+    let res;
+    try {
+        res = await (await fetch(API + '/api/listings/' + id + '/triage', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(TRIAGE_BODY[action]),
+        })).json();
+    } catch (e) {
+        return [list, id];
+    }
+    if (!res || res.error) return [list, id];
+    const index = list.findIndex(x => x.id === id);
+    applyTriage(list[index], res);
+    const stay = UNDO_ACTIONS.includes(action);
+    const after = list.slice(index + 1).concat(list.slice(0, index).reverse());
+    const kept = list.filter(x => matchesVerdicts(x, verdicts));
+    const keptIds = new Set(kept.map(x => x.id));
+    let select = (stay && keptIds.has(id)) ? id : (after.find(x => keptIds.has(x.id)) || {}).id;
+    return [kept, select == null ? null : select];
+}
+
+function unpassButton(d, handler) {
+    if (d.unpassed) {
+        return '<button class="btn tertiary" onclick="' + handler + '(' + d.id + ', \'repass\')"'
+            + ' title="Undo: restore the model\'s pass">Re-pass</button>';
+    }
+    if (!d.passed_filters) return '';
+    return '<button class="btn tertiary" onclick="' + handler + '(' + d.id + ', \'unpass\')"'
+        + ' title="The model passed this but should not have. Keeps the listing, removes the pass.">'
+        + 'Unpass</button>';
+}
+
 function esc(s) {
     if (!s) return '';
     const d = document.createElement('div');

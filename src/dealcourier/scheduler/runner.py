@@ -76,6 +76,20 @@ def start_scheduler() -> None:
         misfire_grace_time=300,  # Still fire if up to 5 min late
     )
 
+    # The alert mailbox. Scheduled unconditionally and cheap when unused: the
+    # job itself checks whether a mailbox is configured, so setting one up in
+    # the dashboard takes effect without a restart.
+    scheduler.add_job(
+        run_mail_poll,
+        "interval",
+        minutes=max(1, cfg.mail_alert_poll_minutes),
+        id="mail_alerts",
+        replace_existing=True,
+        next_run_time=datetime.now().astimezone() + timedelta(seconds=30),
+        misfire_grace_time=120,
+        max_instances=1,
+    )
+
     scheduler.start()
 
     if app_settings.get_schedule_paused():
@@ -90,6 +104,24 @@ def start_scheduler() -> None:
         f"Scheduler started. Scrape interval: {scrape_minutes}m ({source}), "
         f"first run at {scheduler.get_job('scrape_cycle').next_run_time:%H:%M}"
     )
+
+
+def run_mail_poll() -> None:
+    """Import Homegate/Comparis alert emails. Respects the schedule's pause."""
+    from dealcourier.realestate import mailalerts
+
+    cfg = get_config()
+    if not (cfg.mail_alert_user and cfg.mail_alert_password):
+        return
+    if app_settings.get_schedule_paused():
+        return
+    result = mailalerts.poll()
+    if result.get("emails"):
+        logger.info(
+            f"Mail alerts: {result['emails']} email(s), {result['listings']} listing(s), "
+            f"{result.get('new', 0)} new, {result.get('price_updates', 0)} price update(s), "
+            f"{result.get('skipped', 0)} outside every hunt"
+        )
 
 
 def reap_stale_runs() -> int:
@@ -257,7 +289,13 @@ def run_scrape_cycle() -> None:
         # Everything touching the ORM happens here, on this thread. The
         # marketplace workers get plain data only.
         for item in search_items:
-            platforms = [p for p in (item.platforms or ["tutti"]) if p in enabled_shops]
+            kind = item.kind or "goods"
+            allowed = (app_settings.PROPERTY_PLATFORMS if kind == "property"
+                       else app_settings.GOODS_PLATFORMS)
+            platforms = [p for p in (item.platforms or ["tutti"])
+                         if p in enabled_shops and p in allowed
+                         # Email-fed sources arrive through the mailbox poller.
+                         and p not in app_settings.MAIL_PLATFORMS]
             if not platforms:
                 logger.info(f"All marketplaces disabled for '{item.name}', skipping")
                 continue
@@ -271,9 +309,12 @@ def run_scrape_cycle() -> None:
                 name=item.name,
                 run_id=run.id,
                 platforms=platforms,
-                # Generated only if this hunt has no pool yet.
-                pool=get_term_pool(item),
+                # Generated only if this hunt has no pool yet. Property hunts
+                # search by place, not by term, and never get one.
+                pool=get_term_pool(item) if kind == "goods" else [],
                 tuning=term_scoring.tuning(item),
+                kind=kind,
+                criteria=dict(item.property_criteria or {}),
             ))
 
         if not plans:
@@ -419,6 +460,8 @@ class HuntPlan:
     platforms: list[str]
     pool: list[str]
     tuning: term_scoring.Tuning
+    kind: str = "goods"
+    criteria: dict = field(default_factory=dict)
 
 
 def _term_budget(session, search_item_id: int, platform: str,
@@ -598,6 +641,67 @@ def _scrape_marketplace(
     return results
 
 
+def _scrape_property(platform: str, plans: list[HuntPlan], cfg) -> dict[int, PlatformResult]:
+    """Run one real-estate source for every property hunt that uses it."""
+    from dealcourier.realestate import scrape as property_scrape
+
+    results = {
+        p.item_id: PlatformResult(
+            platform=platform,
+            terms_available=len((p.criteria or {}).get("areas") or []),
+        )
+        for p in plans
+    }
+    started = time.monotonic()
+    session = get_session()
+    try:
+        seen = set(
+            session.execute(
+                select(Listing.platform_id).where(Listing.platform == platform)
+            ).scalars().all()
+        )
+        progress.start_platform(platform, sum(r.terms_available for r in results.values()))
+
+        def on_area(found: int, ids: list[int]) -> None:
+            if ids:
+                eval_queue.submit(ids)
+            progress.advance(platform, found, len(ids))
+
+        property_scrape.scrape_platform(platform, plans, results, session, seen, on_area)
+        if platform == "flatfox":
+            released = property_scrape.release_priority(session)
+            if released:
+                eval_queue.submit(released)
+    except Exception as e:
+        logger.error(f"Property scrape on {platform} failed: {e}")
+        for result in results.values():
+            result.error = str(e)[:500]
+    finally:
+        elapsed = round(time.monotonic() - started, 1)
+        for result in results.values():
+            result.seconds = elapsed
+        progress.finish_platform(platform)
+        session.close()
+    return results
+
+
+def _scrape_platform(platform: str, plans: list[HuntPlan], cfg) -> dict[int, PlatformResult]:
+    """One worker per platform, whatever kinds of hunt use it.
+
+    tutti serves both goods and property hunts. Running them in one worker,
+    one after the other, keeps a single request stream against the site, which
+    is what its delay protects.
+    """
+    goods = [p for p in plans if p.kind != "property"]
+    homes = [p for p in plans if p.kind == "property"]
+    results: dict[int, PlatformResult] = {}
+    if goods:
+        results.update(_scrape_marketplace(platform, goods, cfg))
+    if homes:
+        results.update(_scrape_property(platform, homes, cfg))
+    return results
+
+
 def _scrape_all(session, plans: list[HuntPlan], cfg) -> dict[int, list[PlatformResult]]:
     """Run every marketplace, each shared by the hunts that use it."""
     by_platform: dict[str, list[HuntPlan]] = {}
@@ -617,12 +721,12 @@ def _scrape_all(session, plans: list[HuntPlan], cfg) -> dict[int, list[PlatformR
             max_workers=len(platforms), thread_name_prefix="scrape"
         ) as pool:
             for results in pool.map(
-                lambda p: _scrape_marketplace(p, by_platform[p], cfg), platforms
+                lambda p: _scrape_platform(p, by_platform[p], cfg), platforms
             ):
                 merge(results)
     else:
         for platform in platforms:
-            merge(_scrape_marketplace(platform, by_platform[platform], cfg))
+            merge(_scrape_platform(platform, by_platform[platform], cfg))
 
     for plan in plans:
         found = sum(r.found for r in collected[plan.item_id])

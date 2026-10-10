@@ -104,7 +104,8 @@ function huntRows() {
         + ' onclick="event.stopPropagation();toggleHuntEnabled(' + h.id + ',' + !h.enabled + ')">'
         + '</button>'
         + '<div style="flex:1;min-width:0">'
-        + '<div class="hunt-name">' + esc(h.name) + '</div>'
+        + '<div class="hunt-name">' + esc(h.name)
+        + (h.kind === 'property' ? ' <span class="pill kind">home</span>' : '') + '</div>'
         + '<div class="diag ' + esc(h.diagnosis.severity) + '">' + esc(h.diagnosis.text) + '</div>'
         + '</div>'
         + '<div style="flex:0 0 132px;display:flex;gap:5px;flex-wrap:wrap">'
@@ -115,7 +116,9 @@ function huntRows() {
         + ' title="Found by the last scrape">' + (h.new || '—') + '</div>'
         + '<div class="hcol" style="flex:0 0 62px">' + h.relevant + '</div>'
         + '<div class="hcol" style="flex:0 0 54px">' + h.passed + '</div>'
-        + '<div class="hcol" style="flex:0 0 60px">' + h.terms + '</div>'
+        + '<div class="hcol" style="flex:0 0 60px"'
+        + (h.kind === 'property' ? ' title="Home hunts search by place, not by term">—' : '>' + h.terms)
+        + '</div>'
         + '<div class="hcol" style="flex:0 0 54px">'
         + (h.median_factor != null ? h.median_factor + 'x' : '—') + '</div>'
         + '<div class="hcol" style="flex:0 0 82px">'
@@ -153,6 +156,7 @@ async function openHunt(id, tab) {
     huntTab = tab || 'health';
     const items = await (await fetch(API + '/api/search-items')).json();
     huntDraft = items.find(i => i.id === id);
+    if (huntDraft && huntDraft.kind === 'property' && huntTab === 'terms') huntTab = 'health';
     renderHuntDetail(!tab);
 }
 
@@ -174,7 +178,8 @@ function renderHuntDetail(resetScroll) {
         + '<div class="right"><button class="btn" onclick="runHuntNow()">Run now</button></div>'
         + '</div>'
         + '<div class="tabs">'
-        + ['health', 'terms', 'settings'].map(t =>
+        // Home hunts have no term pool, so no Terms tab.
+        + (huntDraft.kind === 'property' ? ['health', 'settings'] : ['health', 'terms', 'settings']).map(t =>
             '<button class="tab' + (huntTab === t ? ' on' : '') + '"'
             + ' onclick="setHuntTab(\'' + t + '\')">'
             + t.charAt(0).toUpperCase() + t.slice(1) + '</button>').join('')
@@ -526,6 +531,7 @@ function markDirtyQuiet(key, value) {
 }
 
 function renderHuntSettings() {
+    if (huntDraft.kind === 'property') return renderPropertySettings();
     const body = document.getElementById('hunt-tab-body');
     body.innerHTML =
         '<div class="card" style="border-color:var(--edge-2)">'
@@ -762,16 +768,9 @@ async function deleteHunt() {
     renderHuntList();
 }
 
-async function newHunt() {
-    const name = prompt('Name for the new hunt');
-    if (!name) return;
-    await fetch(API + '/api/search-items', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, platforms: ['tutti'] }),
-    });
-    await refreshRail();
-    renderHuntList();
-}
+// Goods or home: the two kinds share almost nothing in their settings, so the
+// choice is made up front (see homehunt.js).
+function newHunt() { newHuntDialog(); }
 
 // ─── Describing a hunt ─────────────────────────────────────
 // The server drafts and creates the hunt in the background; this side only

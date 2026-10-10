@@ -18,6 +18,10 @@ PROMPT_MODEL_CHAINS = {
     "listing_evaluation": ("default_model",),
     "search_generation": ("terms_model", "default_model"),
     "search_item_generation": ("search_item_model", "terms_model", "default_model"),
+    "property_evaluation": ("default_model",),
+    # No fallback: the evaluation model usually cannot see, and silently
+    # sending photos to it would fail on every listing.
+    "property_image_analysis": ("vision_model",),
 }
 
 
@@ -74,6 +78,46 @@ class Config:
     # ─── Server ──────────────────────────────────────
     host: str = "127.0.0.1"
     port: int = 8000
+
+    # ─── Sign-in (Google) ──────────────────────────────────────
+    # Google OAuth credentials for the dashboard login. Create them at
+    # console.cloud.google.com -> APIs & Services -> Credentials -> OAuth
+    # client ID -> Web application, with this redirect URI:
+    #     https://<your public host>/auth/callback
+    # Empty client id/secret means sign-in is NOT configured, and every
+    # non-local request is refused -- fail closed, because the alternative is
+    # a dashboard that silently serves itself to the internet.
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    # Comma-separated addresses permitted to sign in. Matched against the
+    # verified email on the Google account; anyone else is refused after a
+    # successful Google login. Empty means nobody, again by design.
+    allowed_emails: str = ""
+    # Signs the session cookie. Generated and persisted on first start if
+    # empty. Changing it signs everyone out.
+    session_secret: str = ""
+    # Requests arriving with a localhost Host header skip sign-in. The app
+    # binds 127.0.0.1, and the tunnel forwards the public hostname, so this
+    # cannot be reached from outside -- but it does mean anyone with a shell
+    # on this machine reaches the dashboard.
+    allow_local_without_login: bool = True
+
+    # ─── Remote MCP endpoint ──────────────────────────────────────
+    # Serves the hunt-management tools over HTTP so Claude can reach them as a
+    # connector, mounted at /mcp/<mcp_secret> inside this same app (and so
+    # through whatever tunnel already publishes the dashboard).
+    #
+    # The secret IS the authentication: there is nothing else in front of it,
+    # so an empty value means the endpoint is not mounted at all. That is the
+    # default, because this endpoint can create and edit hunts and the rest of
+    # the app has no auth of its own. Generate one with
+    #   python -m dealcourier.mcp_server --new-secret
+    mcp_secret: str = ""
+    # Host headers the MCP endpoint will answer to, comma-separated. The SDK
+    # rejects unknown ones as DNS-rebinding attempts, and a tunnel forwards the
+    # public hostname, so the public name has to be listed here or every
+    # request 421s. localhost is always allowed.
+    mcp_allowed_hosts: str = ""
     database_path: str = "data/dealcourier.db"
     log_file: str = "logs/dealcourier.log"
     log_level: str = "INFO"
@@ -130,6 +174,34 @@ class Config:
 
     # ─── Scraper: Anibis ──────────────────────────────────────
     anibis_delay_seconds: float = 2.0
+
+    # ─── Real estate ──────────────────────────────────────
+    # Property hunts (see docs/real-estate-spec.md). Flatfox is a public JSON
+    # API; RealAdvisor is a server-rendered aggregator page, so it gets the
+    # gentler pace.
+    flatfox_delay_seconds: float = 2.0
+    realadvisor_delay_seconds: float = 6.0
+    # Vision-capable model on the same backend, used to look at listing
+    # photos. Empty turns image analysis off everywhere, whatever a hunt says.
+    vision_model: str = ""
+    image_analysis_max_images: int = 6
+    # Master switch for the location report (noise, transit class, commutes,
+    # building register, amenities). All free federal / OSM services.
+    geo_lookups_enabled: bool = True
+    overpass_url: str = "https://overpass-api.de/api/interpreter"
+
+    # ─── Email alerts (Homegate, Comparis) ──────────────────────────────
+    # Homegate and Comparis block automated access, but both send saved-search
+    # alert emails. DealCourier reads those from a dedicated mailbox over IMAP
+    # -- read-only, nothing is deleted or marked -- and imports the listings.
+    # For Gmail: turn on 2-Step Verification, create an App password, and use
+    # it here. Empty user or password = the importer is off.
+    mail_alert_user: str = ""
+    mail_alert_password: str = ""
+    mail_alert_imap_host: str = "imap.gmail.com"
+    # Alerts arrive within minutes of a listing going up; polling on the
+    # 30-minute scrape cycle would throw that head start away.
+    mail_alert_poll_minutes: int = 5
 
     # ─── Notifications ──────────────────────────────────────
     # Master switch only. Everything that passes a hunt's filters is notified;
@@ -192,6 +264,7 @@ def load_config(config_path: str | None = None) -> Config:
         "DEALCOURIER_HOST": "host",
         "DEALCOURIER_PORT": "port",
         "DEALCOURIER_DB": "database_path",
+        "MAIL_ALERT_PASSWORD": "mail_alert_password",
     }
     for env_var, attr in env_overrides.items():
         env_val = os.environ.get(env_var)
@@ -228,7 +301,14 @@ def config_path() -> Path:
 # Values that must never be written back into config.yaml in plain form by
 # anything other than an explicit user action, and never read back out to a
 # client. Kept here so the API layer can't forget.
-SECRET_KEYS = frozenset({"api_key", "discord_webhook_url"})
+SECRET_KEYS = frozenset({
+    "api_key",
+    "discord_webhook_url",
+    "mcp_secret",
+    "google_client_secret",
+    "session_secret",
+    "mail_alert_password",
+})
 
 
 def _loggable(key: str, value) -> str:
@@ -306,4 +386,7 @@ def set_config_value(key: str, value) -> None:
     tail = "" if not lines or lines[-1].endswith(("\n", "\r")) else "\n"
     lines.append(f'{tail}{key}: "{value}"\n')
     path.write_text("".join(lines), encoding="utf-8")
-    logger.info(f"Config updated: {key} = {value!r} (appended to {path})")
+    # Masked like the in-place branch above: this one used to log the raw
+    # value, which put any newly-appended secret straight into the log file --
+    # and the Logs tab renders that verbatim to anyone who can reach the app.
+    logger.info(f"Config updated: {key} = {_loggable(key, value)} (appended to {path})")

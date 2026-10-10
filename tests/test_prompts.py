@@ -25,6 +25,10 @@ NOT_AI_GENERATED = {
     "term_exploration_share",
     "term_tail_min_yield",
     "term_min_runs_before_trimming",
+    # The generator drafts goods hunts. Home hunts are a place, a map and a few
+    # bounds, set up in their own editor (homehunt.js), not described in prose.
+    "kind",
+    "property_criteria",
 }
 
 

@@ -171,3 +171,88 @@ def test_a_failing_term_still_logs_the_term_last(caplog):
     assert "query failed" in line
     assert line.rsplit("·", 1)[1].strip().startswith("some term")
     assert "connection reset" in line
+
+
+# ─── tutti / anibis localization ──────────────────────────────────────
+# Both sites moved title and body into a nested `localization` object. It broke
+# anibis outright (no title meant every edge was dropped) and broke tutti
+# silently, which was worse: listings kept arriving with empty titles and the
+# evaluator kept paying to price them.
+
+def node(**over):
+    n = {
+        "listingID": "123",
+        "localization": {"title": "Lenovo ThinkCentre M720q", "body": "16GB, 512GB SSD"},
+        "formattedPrice": "370.-",
+        "primaryCategory": {"categoryID": "computers"},
+        "postcodeInformation": {"postcode": "5210", "locationName": "Windisch"},
+        "seoInformation": {"deSlug": "aargau/computer/m720q"},
+    }
+    n.update(over)
+    return n
+
+
+@pytest.mark.parametrize("raw,title,body", [
+    ({"localization": {"title": "T", "body": "B"}}, "T", "B"),
+    ({"title": "T", "body": "B"}, "T", "B"),              # pre-rename fallback
+    ({"localization": {"title": "T"}}, "T", ""),           # body may be absent
+    ({"localization": None, "title": "T"}, "T", ""),       # null localization
+    ({}, "", ""),
+])
+def test_localized_text_reads_either_shape(raw, title, body):
+    assert BaseScraper.localized_text(raw) == (title, body)
+
+
+def test_tutti_reads_title_and_body_from_localization(db):
+    from dealcourier.scrapers.tutti import TuttiScraper
+
+    listing = TuttiScraper(timeout=5)._parse_edge({"node": node()}, "m720q")
+    assert listing.title == "Lenovo ThinkCentre M720q"
+    assert listing.description == "16GB, 512GB SSD"
+
+
+def test_tutti_falls_back_to_the_id_only_url_without_a_slug(db):
+    from dealcourier.scrapers.tutti import TuttiScraper
+
+    scraper = TuttiScraper(timeout=5)
+    with_slug = scraper._parse_edge({"node": node()}, "m720q")
+    assert with_slug.url.endswith("/aargau/computer/m720q/123")
+
+    # A null deSlug is now common; an empty url would make the listing
+    # unopenable from its notification.
+    without = scraper._parse_edge({"node": node(seoInformation={"deSlug": None})}, "m720q")
+    assert without.url == "https://www.tutti.ch/de/vi/123"
+
+
+def test_tutti_drops_an_untitled_node_rather_than_pricing_a_blank(db):
+    from dealcourier.scrapers.tutti import TuttiScraper
+
+    assert TuttiScraper(timeout=5)._parse_edge({"node": node(localization={})}, "x") is None
+
+
+def test_tutti_warns_when_only_some_edges_parse(db, caplog):
+    from dealcourier.scrapers.tutti import TuttiScraper
+
+    html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + __import__("json").dumps({"props": {"pageProps": {"dehydratedState": {"queries": [
+            {"state": {"data": {"listings": {"edges": [
+                {"node": node()},
+                {"node": node(localization={})},
+            ]}}}}
+        ]}}}})
+        + "</script>"
+    )
+    with caplog.at_level("WARNING", logger="dealcourier.scrapers.tutti"):
+        results = TuttiScraper(timeout=5)._parse_html(html, "m720q")
+
+    assert len(results) == 1
+    assert "parsed 1 of 2 edges" in caplog.text
+
+
+def test_anibis_reads_title_and_body_from_localization(db):
+    from dealcourier.scrapers.anibis import AnibisScraper
+
+    listing = AnibisScraper(timeout=5)._parse_edge({"node": node()})
+    assert listing.title == "Lenovo ThinkCentre M720q"
+    assert listing.description == "16GB, 512GB SSD"

@@ -19,12 +19,26 @@ from dealcourier.db.models import Setting
 
 logger = logging.getLogger("dealcourier.settings")
 
-ALL_PLATFORMS = ["tutti", "ricardo", "anibis"]
+# Second-hand marketplaces, searched by keyword term.
+GOODS_PLATFORMS = ["tutti", "ricardo", "anibis"]
+# Real-estate sources, searched by place + criteria. tutti appears in both: its
+# realEstate category is reached through the same scraper.
+PROPERTY_PLATFORMS = ["flatfox", "realadvisor", "tutti", "comparis", "homegate", "immoscout24"]
+# Fed by alert emails rather than scraped, so the scrape cycle skips them; the
+# mailbox poller (realestate/mailalerts.py) is their only way in.
+MAIL_PLATFORMS = ["comparis", "homegate", "immoscout24"]
+ALL_PLATFORMS = ["tutti", "ricardo", "anibis", "flatfox", "realadvisor", "comparis", "homegate",
+                 "immoscout24"]
 
 ENABLED_SHOPS_KEY = "enabled_shops"
+# Which platforms existed when the toggles were last saved. The enabled list
+# alone cannot tell "switched off" from "did not exist yet", so without this a
+# platform added in an update would arrive disabled on every existing install.
+KNOWN_SHOPS_KEY = "known_shops"
 SCRAPE_INTERVAL_KEY = "scrape_interval_minutes"
 SCHEDULE_PAUSED_KEY = "schedule_paused"
 DEAL_FILTERS_KEY = "deal_filters"
+HOME_FILTERS_KEY = "home_filters"
 
 
 def _get(key: str) -> str | None:
@@ -72,13 +86,22 @@ def get_enabled_shops() -> list[str]:
     except (TypeError, ValueError):
         logger.warning(f"Corrupt {ENABLED_SHOPS_KEY} setting, falling back to all shops")
         return ALL_PLATFORMS[:]
-    return [p for p in ALL_PLATFORMS if p in stored]
+    try:
+        known = json.loads(_get(KNOWN_SHOPS_KEY) or "null")
+    except (TypeError, ValueError):
+        known = None
+    # Installs that saved toggles before the setting existed knew exactly the
+    # original three.
+    if not isinstance(known, list):
+        known = GOODS_PLATFORMS
+    return [p for p in ALL_PLATFORMS if p in stored or p not in known]
 
 
 def set_enabled_shops(platforms: list[str]) -> list[str]:
     """Persist the enabled platforms; returns the normalised list."""
     enabled = [p for p in ALL_PLATFORMS if p in platforms]
     _set(ENABLED_SHOPS_KEY, json.dumps(enabled))
+    _set(KNOWN_SHOPS_KEY, json.dumps(ALL_PLATFORMS))
     return enabled
 
 
@@ -113,6 +136,28 @@ def set_schedule_paused(paused: bool) -> None:
 
 
 # ─── Deal filters ──────────────────────────────────────────
+
+def _get_json_dict(key: str) -> dict | None:
+    raw = _get(key)
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"Corrupt {key} setting, ignoring it")
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def get_home_filters() -> dict | None:
+    """The Homes screen's filter state. Same reasoning as the deal filters:
+    it has to follow you from the desktop to the phone."""
+    return _get_json_dict(HOME_FILTERS_KEY)
+
+
+def set_home_filters(filters: dict) -> None:
+    _set(HOME_FILTERS_KEY, json.dumps(filters))
+
 
 def get_deal_filters() -> dict | None:
     """The Deals screen's filter state, or None when never saved.

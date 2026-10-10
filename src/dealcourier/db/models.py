@@ -22,6 +22,12 @@ class Base(DeclarativeBase):
     pass
 
 
+# Python None stored as SQL NULL rather than the JSON text 'null'. Matters for
+# `property_details`, whose NULL-ness is what separates goods from homes in
+# queries: a JSON 'null' would slip past `IS NULL` and turn up in both views.
+NullableJSON = JSON(none_as_null=True)
+
+
 class Listing(Base):
     __tablename__ = "listings"
     __table_args__ = (
@@ -89,10 +95,46 @@ class Listing(Base):
     # out yourself are different things, and the Deals verdict filter treats
     # "dismissed" as its own state.
     dismissed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # You overruled the model: it passed, you say it should not have. Kept
+    # apart from dismissed_at because the two answer different questions --
+    # dismissing hides a listing from the queue, unpassing corrects the verdict
+    # (passed_filters goes False) while the listing stays visible and stored.
+    # The timestamp is what tells "you unpassed it" from "the model failed it",
+    # and what makes it reversible.
+    unpassed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     notified: Mapped[bool] = mapped_column(Boolean, default=False)
     notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
+    # ─── Property listings ──────────────────────────────────────
+    # NULL throughout for goods. See docs/real-estate-spec.md: a flat is judged
+    # mostly on where it is and what the photos show, neither of which is in
+    # the text the goods evaluator reads.
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # exact | address | place | postcode -- how far to trust the pin. Dedupe
+    # and the noise lookup only mean something at exact/address precision.
+    geo_precision: Mapped[str | None] = mapped_column(String, nullable=True)
+    rooms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    living_area_m2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    image_urls: Mapped[list | None] = mapped_column(NullableJSON, nullable=True)
+    property_details: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
+    geo_report: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
+    market: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
+    image_analysis: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
+    image_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    # 0-100 overall attractiveness from the property evaluator.
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # The same flat seen earlier on another source. Never evaluated or alerted;
+    # the original is the one you triage.
+    duplicate_of_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("listings.id", ondelete="SET NULL"), nullable=True
+    )
+
     search_item: Mapped["SearchItem | None"] = relationship(back_populates="listings")
+
+    @property
+    def is_property(self) -> bool:
+        return self.property_details is not None
 
 
 class SearchItem(Base):
@@ -101,6 +143,11 @@ class SearchItem(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # "goods" hunts search by generated keyword terms; "property" hunts search
+    # by place + criteria and ignore the whole term machinery. See
+    # docs/real-estate-spec.md for the criteria shape.
+    kind: Mapped[str] = mapped_column(String, default="goods")
+    property_criteria: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     platforms: Mapped[list] = mapped_column(JSON, default=["tutti"])
     search_terms_specific_prompt: Mapped[str | None] = mapped_column(
         Text, nullable=True
@@ -293,6 +340,24 @@ class Prompt(Base):
     customized: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class GeoCache(Base):
+    """Answers from the free geo services, keyed by service + rounded point.
+
+    Neighbouring flats share a noise cell, a transit class and a commute, and a
+    re-evaluation asks the same questions again. These services are free but
+    rate limited, so each answer is fetched once. `value` may be JSON null: a
+    known "no data here" is as worth remembering as a hit.
+    """
+
+    __tablename__ = "geo_cache"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[dict | list | None] = mapped_column(JSON, nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now
     )
 
 

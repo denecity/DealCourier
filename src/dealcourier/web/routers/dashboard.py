@@ -31,6 +31,7 @@ def list_listings(
     max_distance_km: float | None = None,
     max_auction_hours: float | None = None,
     listed_within_hours: float | None = None,
+    kind: str | None = None,
     sort: str = "scraped_at",
     order: str = "desc",
     page: int = Query(1, ge=1),
@@ -45,6 +46,12 @@ def list_listings(
         # list means "no filter", same as omitting it.
         if platform:
             query = query.where(Listing.platform.in_(platform))
+        # Homes have their own screen with their own filters; the Deals queue
+        # asks for goods only. Omitted = both, for API callers that predate it.
+        if kind == "goods":
+            query = query.where(Listing.property_details.is_(None))
+        elif kind == "property":
+            query = query.where(Listing.property_details.is_not(None))
         if search_item_id:
             query = query.where(Listing.search_item_id.in_(search_item_id))
 
@@ -84,6 +91,7 @@ def list_listings(
                     clauses.append(and_(
                         Listing.is_relevant == True,
                         Listing.passed_filters == False,
+                        Listing.unpassed_at.is_(None),
                         Listing.value_factor.is_not(None),
                         Listing.value_factor >= NEAR_MISS_MARGIN,
                     ))
@@ -91,6 +99,8 @@ def list_listings(
                     clauses.append(Listing.is_relevant == True)
                 elif name == "irrelevant":
                     clauses.append(Listing.is_relevant == False)
+                elif name == "unpassed":
+                    clauses.append(Listing.unpassed_at.is_not(None))
                 elif name == "dismissed":
                     clauses.append(Listing.dismissed_at.is_not(None))
                 elif name == "shortlisted":
@@ -227,20 +237,17 @@ def delete_all_listings():
 @router.post("/listings/{listing_id}/unpass")
 def unpass_listing(listing_id: int):
     """Manually mark a listing as filtered — used when the AI filter
-    passed something it shouldn't have."""
-    session = get_session()
-    try:
-        listing = session.get(Listing, listing_id)
-        if listing is None:
-            return {"error": "Not found"}
-        listing.passed_filters = False
-        session.commit()
-        return {"status": "unpassed", "id": listing_id}
-    except Exception as e:
-        session.rollback()
-        return {"error": str(e)}
-    finally:
-        session.close()
+    passed something it shouldn't have.
+
+    Kept for API callers; the dashboard uses the triage endpoint, and this
+    delegates to it so both record the unpass the same (undoable) way.
+    """
+    from dealcourier.web.routers.hunts import TriageAction, triage_listing
+
+    result = triage_listing(listing_id, TriageAction(unpassed=True))
+    if "error" in result:
+        return result
+    return {"status": "unpassed", "id": listing_id}
 
 
 @router.get("/listings/{listing_id}")
@@ -340,6 +347,7 @@ def _listing_to_dict(listing: Listing) -> dict:
         "is_relevant": listing.is_relevant,
         "shortlisted": bool(listing.shortlisted),
         "dismissed": listing.dismissed_at is not None,
+        "unpassed": listing.unpassed_at is not None,
         "relevance_reason": listing.relevance_reason,
         "estimated_value": listing.estimated_value,
         "value_factor": listing.value_factor,
@@ -350,4 +358,5 @@ def _listing_to_dict(listing: Listing) -> dict:
         "passed_filters": listing.passed_filters,
         "notified": listing.notified,
         "notified_at": listing.notified_at.isoformat() if listing.notified_at else None,
+        "kind": "property" if listing.property_details is not None else "goods",
     }

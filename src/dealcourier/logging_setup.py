@@ -17,6 +17,7 @@ inter-request delay), silently dropping entries from the UI.
 import logging
 import logging.handlers
 import sys
+import time
 from pathlib import Path
 
 # Shared by the file formatter and web/routers/logs.py. The thread name is in
@@ -110,6 +111,51 @@ class ColourFormatter(logging.Formatter):
         )
 
 
+class ResilientTimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+    """A TimedRotatingFileHandler that survives a rename it is not allowed to do.
+
+    On Windows os.rename fails outright (WinError 32) when anything else holds
+    the file open -- an editor, a `Get-Content -Wait`, an antivirus scan, or the
+    dashboard's own log tail. The stdlib handler lets that out of doRollover,
+    and because `rolloverAt` is only advanced on success it then retries on
+    *every single record*. Worse, BaseRotatingHandler.emit routes the failure to
+    handleError, so none of those records reach the file either: one blocked
+    midnight rename silently costs the entire day's log and replaces it with a
+    traceback per line on stderr.
+
+    Here the failure is reported once and then dropped until the next window.
+    The current file stays open and keeps receiving records -- the day simply
+    is not split at midnight, which is strictly better than losing it.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._rollover_failed = False
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+            self._rollover_failed = False
+        except OSError as e:
+            # doRollover closes the stream before renaming, so it has to be
+            # reopened or every later record goes nowhere.
+            if self.stream is None:
+                self.stream = self._open()
+            # Move past this window; without it shouldRollover stays true and
+            # the failure repeats on every record.
+            self.rolloverAt = self.computeRollover(int(time.time()))
+            if not self._rollover_failed:
+                self._rollover_failed = True
+                # Straight to stderr, not through logging: this runs inside
+                # emit(), and logging from here would re-enter the handler.
+                print(
+                    f"[logging] could not rotate {self.baseFilename}: {e}. "
+                    f"Still writing to the same file; will try again at the "
+                    f"next rollover.",
+                    file=sys.stderr,
+                )
+
+
 def setup_logging(log_file: str = "logs/dealcourier.log", level: str | int = logging.INFO) -> None:
     """Configure the root logger. `level` accepts "DEBUG" or logging.DEBUG."""
     if isinstance(level, str):
@@ -122,7 +168,7 @@ def setup_logging(log_file: str = "logs/dealcourier.log", level: str | int = log
     root.setLevel(level)
     root.handlers.clear()
 
-    file_handler = logging.handlers.TimedRotatingFileHandler(
+    file_handler = ResilientTimedRotatingFileHandler(
         log_path, when="midnight", backupCount=30, encoding="utf-8",
     )
     file_handler.setFormatter(logging.Formatter(FILE_FORMAT, datefmt=DATE_FORMAT))

@@ -125,7 +125,9 @@ class AnibisScraper(BaseScraper):
             if not listing_id:
                 return None
 
-            title = node.get("title", "")
+            # Title and body live under `localization` now -- see
+            # BaseScraper.localized_text.
+            title, description = self.localized_text(node)
             if not title:
                 return None
 
@@ -167,7 +169,7 @@ class AnibisScraper(BaseScraper):
                 platform="anibis",
                 platform_id=str(listing_id),
                 title=title,
-                description=node.get("body", ""),
+                description=description,
                 category=str((node.get("primaryCategory", {}) or {}).get("categoryID", "")),
                 price=price,
                 url=url,

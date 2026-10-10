@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "dealcourier": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "C:\\Users\\denec\\Documents\\Projects\\DealCourier",
+        "python",
+        "-m",
+        "dealcourier.mcp_server"
+      ],
+      "env": {
+        "DEALCOURIER_CONFIG": "C:\\Users\\denec\\Documents\\Projects\\DealCourier\\config.yaml",
+        "DEALCOURIER_DB": "C:\\Users\\denec\\Documents\\Projects\\DealCourier\\data\\dealcourier.db"
+      }
+    }
+  }
+}

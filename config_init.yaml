@@ -89,6 +89,15 @@ ricardo_auction_max_hours: 72.0    # skip auctions ending further out than this.
 # ─── Scraper: Anibis ──────────────────────────────────────
 anibis_delay_seconds: 2.0          # seconds between requests
 
+# ─── Real estate (property hunts) ──────────────────────────────
+flatfox_delay_seconds: 2.0         # Flatfox public API
+realadvisor_delay_seconds: 6.0     # RealAdvisor aggregator pages
+vision_model: ""                   # vision-capable model id for photo analysis,
+                                   # e.g. "google/gemini-2.5-flash". Empty = off.
+image_analysis_max_images: 6       # photos sent per listing
+geo_lookups_enabled: true          # noise, transit class, commutes, building data
+overpass_url: "https://overpass-api.de/api/interpreter"
+
 # ─── Notifications ──────────────────────────────────────
 # DealCourier notifies via a Discord webhook. Create one in Discord:
 #   channel settings -> Integrations -> Webhooks -> New Webhook -> Copy URL.

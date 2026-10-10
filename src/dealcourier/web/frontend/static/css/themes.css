@@ -37,6 +37,7 @@
     --ink: #f4f0f8;       /* primary text, numbers */
     --ink-rgb: 244, 240, 248;
     --on-ink: #131220;    /* text ON a filled accent button */
+    --on-photo: #ffffff;  /* text on the dark scrim over a photo; same in both themes */
 
     /* accents -- semantics below */
     --mint: #5eead4;   --mint-rgb: 94, 234, 212;
@@ -44,6 +45,12 @@
     --lilac: #e2b8f5;  --lilac-rgb: 226, 184, 245;
     --peach: #f9c46b;  --peach-rgb: 249, 196, 107;
     --rose: #f4718a;   --rose-rgb: 244, 113, 138;
+    /* marketplace identity only -- the real-estate sources */
+    --sky: #7dd3fc;    --sky-rgb: 125, 211, 252;
+    --coral: #fb9f7a;  --coral-rgb: 251, 159, 122;
+    --leaf: #a3e635;   --leaf-rgb: 163, 230, 53;
+    --berry: #f0abfc;  --berry-rgb: 240, 171, 252;
+    --amber: #fcd34d;  --amber-rgb: 252, 211, 77;
 }
 
 [data-theme="light"] {
@@ -54,11 +61,17 @@
     --dim: #6d6553; --ter: #5c5443; --sec: #4b4435; --sec-2: #40392c;
     --body: #383226; --prose: #2e281f; --ink: #201c14; --ink-rgb: 32, 28, 20;
     --on-ink: #fbf9f2;
+    --on-photo: #ffffff;
     --mint: #0d6f60;  --mint-rgb: 13, 111, 96;
     --peri: #3f4faa;  --peri-rgb: 63, 79, 170;
     --lilac: #8a3391; --lilac-rgb: 138, 51, 145;
     --peach: #9a5a09; --peach-rgb: 154, 90, 9;
     --rose: #b02a3f;  --rose-rgb: 176, 42, 63;
+    --sky: #0b6c97;   --sky-rgb: 11, 108, 151;
+    --coral: #a7461f; --coral-rgb: 167, 70, 31;
+    --leaf: #4d7c0f;  --leaf-rgb: 77, 124, 15;
+    --berry: #9d2fa8; --berry-rgb: 157, 47, 168;
+    --amber: #8a6400; --amber-rgb: 138, 100, 0;
 }
 
 /* ─── Accent semantics ─────────────────────────────────────────────────────
@@ -71,15 +84,26 @@
  *   --rose    failure / destructive / deadline
  *
  * Marketplace identity colours are load-bearing and used wherever a
- * marketplace appears. A fourth marketplace needs its own hue.
+ * marketplace appears. A fourth marketplace needs its own hue: the
+ * real-estate sources took --sky, --coral, --leaf, --berry and --amber, which mean nothing else.
  */
 .m-tutti   { color: var(--mint); }
 .m-ricardo { color: var(--peri); }
 .m-anibis  { color: var(--lilac); }
+.m-flatfox { color: var(--sky); }
+.m-realadvisor { color: var(--coral); }
+.m-comparis { color: var(--leaf); }
+.m-homegate { color: var(--berry); }
+.m-immoscout24 { color: var(--amber); }
 
 .pill.m-tutti   { border-color: var(--mint);  background: rgba(var(--mint-rgb), .13); }
 .pill.m-ricardo { border-color: var(--peri);  background: rgba(var(--peri-rgb), .13); }
 .pill.m-anibis  { border-color: var(--lilac); background: rgba(var(--lilac-rgb), .13); }
+.pill.m-flatfox { border-color: var(--sky);   background: rgba(var(--sky-rgb), .13); }
+.pill.m-realadvisor { border-color: var(--coral); background: rgba(var(--coral-rgb), .13); }
+.pill.m-comparis { border-color: var(--leaf);  background: rgba(var(--leaf-rgb), .13); }
+.pill.m-homegate { border-color: var(--berry); background: rgba(var(--berry-rgb), .13); }
+.pill.m-immoscout24 { border-color: var(--amber); background: rgba(var(--amber-rgb), .13); }
 
 /* The page surround follows the theme too, or a short screen shows the browser
    default below the app. */

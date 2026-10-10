@@ -92,6 +92,8 @@ function dealQuery() {
     if (filters.auctionEndsWithinHours) p.set('max_auction_hours', filters.auctionEndsWithinHours);
     p.set('sort', filters.sort);
     p.set('per_page', '100');
+    // Homes have their own screen, filters and sense of "a good deal".
+    p.set('kind', 'goods');
     return p.toString();
 }
 
@@ -100,7 +102,7 @@ async function loadDeals(keepSelection = true) {
     const data = await (await fetch(API + '/api/listings?' + dealQuery())).json();
     if (!totalUnfiltered) {
         // Fetched once, only to make the empty state honest about scale.
-        const all = await (await fetch(API + '/api/listings?per_page=1')).json();
+        const all = await (await fetch(API + '/api/listings?per_page=1&kind=goods')).json();
         totalUnfiltered = all.total || 0;
     }
     deals = data.listings || [];
@@ -309,10 +311,10 @@ function renderDetail() {
         + '</div>'
 
         + '<div class="actions">'
-        + '<button class="btn primary" onclick="triage(' + d.id + ', \'shortlist\')">'
-        + (d.shortlisted ? 'Shortlisted' : 'Shortlist') + '</button>'
+        + shortlistButton(d, 'triage')
         + '<button class="btn danger" onclick="triage(' + d.id + ', \'dismiss\')">Dismiss</button>'
-        + '<span class="keys">↵ open listing · S shortlist · D dismiss · J / K next</span>'
+        + unpassButton(d, 'triage')
+        + '<span class="keys">↵ open listing · S shortlist · D dismiss · U unpass · J / K next</span>'
         + '</div>';
 }
 
@@ -323,17 +325,14 @@ function step(delta) {
     if (next) selectDeal(next.id);
 }
 
+// Triaging is a stream: shortlisting, dismissing and unpassing move on to the
+// next deal. A deal only leaves the queue when it no longer matches the active
+// verdict chips -- shortlisting under "Passed" keeps it, unshortlisting under
+// "Shortlisted" drops it. Undo actions stay on the deal you are looking at.
 async function triage(id, action) {
-    const body = action === 'shortlist' ? { shortlisted: true } : { dismissed: true };
-    await fetch(API + '/api/listings/' + id + '/triage', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-    });
-    // Advance before reloading: triaging is a stream, and stopping to re-read
-    // the thing you just dealt with is the wrong default.
-    const index = deals.findIndex(d => d.id === id);
-    deals = deals.filter(d => d.id !== id);
-    selectedDeal = deals[Math.min(index, deals.length - 1)] || null;
+    const [kept, select] = await runTriage(deals, id, action, filters.verdicts);
+    deals = kept;
+    selectedDeal = deals.find(d => d.id === select) || null;
     renderQueue();
     renderDetail();
     document.getElementById('deal-count').textContent = deals.length + ' matching';
@@ -385,7 +384,8 @@ function renderFilters() {
     const el = document.getElementById('deal-filters');
     el.className = 'filters';
     el.innerHTML =
-        chipGroup('Hunt', huntsCache.map(h => ({ label: h.name, value: h.id })),
+        chipGroup('Hunt', huntsCache.filter(h => h.kind !== 'property')
+                                   .map(h => ({ label: h.name, value: h.id })),
                   filters.hunts, 'toggleHunt')
         + chipGroup('Marketplace',
                     ['tutti', 'ricardo', 'anibis'].map(m => ({ label: m, value: m })),
@@ -395,6 +395,8 @@ function renderFilters() {
             { label: 'Near miss', value: 'near_miss' },
             { label: 'Right product', value: 'relevant' },
             { label: 'Wrong product', value: 'irrelevant' },
+            { label: 'Shortlisted', value: 'shortlisted' },
+            { label: 'Unpassed', value: 'unpassed' },
             { label: 'Dismissed', value: 'dismissed' },
         ], filters.verdicts, 'toggleVerdict')
 
@@ -493,8 +495,12 @@ document.addEventListener('keydown', e => {
 
     if (e.key === 'j' || e.key === 'J') { e.preventDefault(); step(1); }
     else if (e.key === 'k' || e.key === 'K') { e.preventDefault(); step(-1); }
-    else if (e.key === 's' || e.key === 'S') { e.preventDefault(); triage(selectedDeal.id, 'shortlist'); }
+    else if (e.key === 's' || e.key === 'S') { e.preventDefault(); triage(selectedDeal.id, toggleShortlistAction(selectedDeal)); }
     else if (e.key === 'd' || e.key === 'D') { e.preventDefault(); triage(selectedDeal.id, 'dismiss'); }
+    else if ((e.key === 'u' || e.key === 'U') && (selectedDeal.passed_filters || selectedDeal.unpassed)) {
+        e.preventDefault();
+        triage(selectedDeal.id, selectedDeal.unpassed ? 'repass' : 'unpass');
+    }
     else if (e.key === 'Enter') {
         const url = safeUrl(selectedDeal.url);
         if (url) window.open(url, '_blank', 'noopener');

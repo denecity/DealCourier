@@ -74,11 +74,28 @@ class TuttiScraper(BaseScraper):
             if listing is not None:
                 results.append(listing)
 
+        # A silently partial parse is exactly how the localization rename went
+        # unnoticed: the scrape kept "working" and only the titles were empty.
+        # Dropped edges are now visible in the log.
+        if len(results) < len(edges):
+            logger.warning(
+                f"Tutti '{search_term}': parsed {len(results)} of {len(edges)} "
+                f"edges -- the rest had no title or no usable price"
+            )
+
         return results
 
     def _parse_edge(self, edge: dict, search_term: str) -> RawListing | None:
         node = edge.get("node", {})
         if not node:
+            return None
+
+        # Title and body live under `localization` now -- see
+        # BaseScraper.localized_text. A node with neither is a schema change,
+        # not a listing: dropping it keeps untitled listings out of the
+        # evaluator, which cannot price what it cannot read.
+        title, description = self.localized_text(node)
+        if not title:
             return None
 
         # 0 means free ("Gratis"); None means unparseable. Free listings are
@@ -93,10 +110,16 @@ class TuttiScraper(BaseScraper):
         except (KeyError, TypeError):
             image_url = None
 
-        # Build URL
+        # Build URL. A fifth of listings now come back with a null deSlug; the
+        # id-only form resolves fine, whereas the empty string this used to
+        # produce made the listing unopenable from its notification.
         listing_id = node.get("listingID", "")
-        slug = node.get("seoInformation", {}).get("deSlug", "")
-        url = f"https://www.tutti.ch/de/vi/{slug}/{listing_id}" if slug else ""
+        slug = (node.get("seoInformation") or {}).get("deSlug") or ""
+        url = (
+            f"https://www.tutti.ch/de/vi/{slug}/{listing_id}"
+            if slug
+            else f"https://www.tutti.ch/de/vi/{listing_id}"
+        )
 
         # Parse timestamp
         listed_at = None
@@ -112,8 +135,8 @@ class TuttiScraper(BaseScraper):
         return RawListing(
             platform="tutti",
             platform_id=str(listing_id),
-            title=node.get("title", ""),
-            description=node.get("body", ""),
+            title=title,
+            description=description,
             category=str(node.get("primaryCategory", {}).get("categoryID", "")),
             price=price,
             url=url,

@@ -42,6 +42,33 @@ def single_message(
     return _extract_json(text)
 
 
+def vision_message(
+    system: str,
+    user_content: str,
+    image_data_urls: list[str],
+    model: str,
+    max_tokens: int | None = None,
+) -> dict | None:
+    """Like single_message, with images attached to the user turn.
+
+    The model is required: vision goes to `vision_model`, which is configured
+    separately because the cheap high-volume evaluation model usually cannot
+    see. Images make the request slow, so it gets double the usual timeout.
+    """
+    cfg = get_config()
+    text = get_provider().complete(
+        system=system,
+        user_content=user_content,
+        model=model,
+        max_tokens=max_tokens or cfg.ai_max_tokens,
+        timeout=cfg.ai_request_timeout_seconds * 2,
+        images=image_data_urls,
+    )
+    if text is None:
+        return None
+    return _extract_json(text)
+
+
 def _extract_json(text: str) -> dict | None:
     """Parse JSON from a text response. Tolerates markdown code fences."""
     text = text.strip()

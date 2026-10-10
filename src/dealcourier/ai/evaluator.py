@@ -251,6 +251,15 @@ def evaluate_listing_single(listing_id: int) -> bool:
         if listing is None or listing.evaluated:
             return False
 
+        # Homes go through their own pipeline: location report, comparables,
+        # photos. Dispatched here so the queue, the backstop and the "evaluate
+        # all" button need no knowledge of listing kinds.
+        if listing.property_details is not None:
+            session.close()
+            from dealcourier.realestate.evaluator import evaluate_property_listing
+
+            return evaluate_property_listing(listing_id)
+
         # Hard-filter pre-check: if the listing can't pass numeric thresholds
         # regardless of what the AI would estimate, skip the API call entirely
         # and mark as filtered. Saves tokens on obviously-out-of-range items.

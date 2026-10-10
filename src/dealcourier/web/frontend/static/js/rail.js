@@ -24,6 +24,7 @@ function go(screen, arg) {
     // The queue keeps its selection when you come back, so only the screens
     // that show live or derived data reload on entry.
     if (screen === 'deals') loadDeals();
+    else if (screen === 'homes') enterHomes();
     else if (screen === 'hunts') arg ? openHunt(arg) : renderHuntList();
     else if (screen === 'engine') renderEngine();
     else if (screen === 'settings') renderSettings();

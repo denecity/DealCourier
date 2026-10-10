@@ -1,16 +1,21 @@
 """FastAPI application setup."""
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from starlette.middleware.sessions import SessionMiddleware
+
+from dealcourier.web import auth, mcp_mount
 from dealcourier.web.routers import (
     analytics,
     dashboard,
     hunts,
     logs,
     prompts,
+    properties,
     scheduler,
     search_items,
     settings,
@@ -18,7 +23,28 @@ from dealcourier.web.routers import (
 
 FRONTEND_DIR = Path(__file__).parent / "frontend"
 
-app = FastAPI(title="DealCourier", version="2.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Hold open whatever the mounted sub-apps need for the process lifetime.
+
+    Only the MCP endpoint needs anything today, and only when it is mounted at
+    all; see `mcp_mount`.
+    """
+    async with mcp_mount.lifespan():
+        yield
+
+
+app = FastAPI(title="DealCourier", version="2.0.0", lifespan=lifespan)
+
+# Sign-in, and the gate in front of everything else.
+#
+# Order matters and is the reverse of how it reads: add_middleware puts each
+# new layer OUTSIDE the previous one, so SessionMiddleware must be added last
+# to wrap the auth middleware -- otherwise request.session does not exist yet
+# when the gate looks for a signed-in address.
+app.middleware("http")(auth.auth_middleware)
+app.add_middleware(SessionMiddleware, **auth.session_settings())
+app.include_router(auth.router)
 
 # Register API routers
 app.include_router(dashboard.router, prefix="/api")
@@ -29,12 +55,18 @@ app.include_router(settings.router, prefix="/api")
 app.include_router(scheduler.router, prefix="/api")
 app.include_router(prompts.router, prefix="/api")
 app.include_router(logs.router, prefix="/api")
+app.include_router(properties.router, prefix="/api")
 
 # Serve static files (CSS, JS). Mounted unconditionally: the dashboard loads
 # its stylesheets and scripts from here, so a missing directory should fail
 # loudly at startup rather than serving an unstyled, non-functional page.
 static_dir = FRONTEND_DIR / "static"
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+# The MCP endpoint for Claude, mounted only when a secret path is configured.
+# Must happen at import time: the lifespan above starts its session manager,
+# and that only exists once the sub-app has been built.
+mcp_mount.mount(app)
 
 
 def static_version() -> str:

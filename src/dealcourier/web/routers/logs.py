@@ -155,72 +155,58 @@ async def stream_logs():
 
     async def event_generator():
         path = _log_path()
-        f = _open_for_tail(path)
-        try:
-            # Rotation is detected by comparing the open file's stat
-            # to the path's current stat on each loop. In normal
-            # operation they're the same file, so the stats track each
-            # other exactly. After TimedRotatingFileHandler rotates at
-            # midnight, the open file is the renamed (now frozen) file
-            # while `path` points at a fresh, growing file, so the two
-            # stats will never match again -> we reopen.
-            buf = ""
+        # Start at the current end of the file: the page loads its history from
+        # /api/logs and only wants what arrives after that.
+        offset = _file_size(path) or 0
+        identity = _file_identity(path)
+        buf = b""
 
-            while True:
-                if f is not None:
-                    open_id = _stat_id(f)
-                else:
-                    open_id = None
+        while True:
+            emitted = False
+            size = _file_size(path)
+
+            if size is None:
+                # File missing (e.g. briefly, mid-rotation); look again next tick.
+                identity = None
+                yield ": keepalive\n\n"
+                await asyncio.sleep(1)
+                continue
+
+            current = _file_identity(path)
+            # Rotation replaces the file, which shows up either as a different
+            # file behind the same path or as one shorter than how far we had
+            # already read. Restart from the beginning of the new file so the
+            # first records after midnight are not skipped.
+            if current != identity or size < offset:
+                identity = current
+                offset = 0
+                buf = b""
+
+            if size > offset:
                 try:
-                    cur_id = _path_id(path)
-                except FileNotFoundError:
-                    cur_id = None
-
-                if cur_id != open_id:
-                    # Rotation (or the file (re)appeared / disappeared).
-                    if f is not None:
-                        f.close()
-                        f = None
-                    if cur_id is None:
-                        # File gone; emit keepalive and retry next loop.
-                        yield ": keepalive\n\n"
-                        await asyncio.sleep(1)
-                        continue
-                    # The old file was renamed and a fresh (currently
-                    # empty) file was created. Seek to its end so we
-                    # don't replay any lines already written between
-                    # rotation and our detection.
-                    f = _open_for_tail(path)
-                    buf = ""
-
-                if f is None:
+                    chunk, offset = _read_from(path, offset)
+                except OSError:
                     yield ": keepalive\n\n"
                     await asyncio.sleep(1)
                     continue
 
-                chunk = f.read()
+                buf += chunk
+                # Only complete lines are decoded, so a multi-byte character
+                # straddling two reads is never cut in half.
+                if b"\n" in buf:
+                    *lines, buf = buf.split(b"\n")
+                    for raw in lines:
+                        entry = _parse_line(raw.decode("utf-8", "replace"))
+                        if entry is None:
+                            continue
+                        yield f"data: {json.dumps(entry)}\n\n"
+                        emitted = True
 
-                if chunk:
-                    buf += chunk
-                    # Emit any complete lines; keep the trailing
-                    # partial line buffered for the next iteration.
-                    if "\n" in buf:
-                        parts = buf.split("\n")
-                        buf = parts[-1]
-                        for line in parts[:-1]:
-                            entry = _parse_line(line)
-                            if entry is None:
-                                continue
-                            data = json.dumps(entry)
-                            yield f"data: {data}\n\n"
-                else:
-                    # No new data; keep the connection alive.
-                    yield ": keepalive\n\n"
+            if not emitted:
+                # Keep the connection alive through quiet periods.
+                yield ": keepalive\n\n"
 
-                await asyncio.sleep(1)
-        finally:
-            if f is not None:
-                f.close()
+            await asyncio.sleep(1)
 
     return StreamingResponse(
         event_generator(),
@@ -232,23 +218,33 @@ async def stream_logs():
     )
 
 
-def _open_for_tail(path: Path):
-    """Open `path` for tailing, seeked to end. Returns None if missing."""
-    if not path.exists():
+def _file_size(path: Path) -> int | None:
+    """Current size of `path`, or None if it cannot be stat-ed."""
+    try:
+        return path.stat().st_size
+    except OSError:
         return None
-    f = path.open("r", encoding="utf-8", errors="replace")
-    f.seek(0, os.SEEK_END)
-    return f
 
 
-def _stat_id(f) -> tuple:
-    """Return an identity tuple for an open file handle."""
-    st = os.fstat(f.fileno())
-    # st_ino is unreliable on Windows, so include dev, mtime and size.
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+def _file_identity(path: Path) -> tuple | None:
+    """Identity of whatever `path` points at now, for rotation detection."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
-def _path_id(path: Path) -> tuple:
-    """Return an identity tuple for `path` (must exist)."""
-    st = path.stat()
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+def _read_from(path: Path, offset: int) -> tuple[bytes, int]:
+    """Read `path` from `offset` to EOF, closing it again immediately.
+
+    The file is deliberately NOT held open between polls. On Windows a plain
+    open() withholds FILE_SHARE_DELETE, so a handle kept here makes the log
+    handler's midnight os.rename fail with WinError 32 -- and a blocked
+    rotation used to drop every subsequent log record (see
+    logging_setup.ResilientTimedRotatingFileHandler). Reopening once a second
+    costs nothing and keeps the log rotatable while the UI is tailing it.
+    """
+    with path.open("rb") as f:
+        f.seek(offset)
+        return f.read(), f.tell()

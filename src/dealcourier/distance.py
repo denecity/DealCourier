@@ -125,6 +125,35 @@ def resolve_coords(
     return coords_for_postcode(postcode) or coords_for_place(place)
 
 
+_plz_names: dict[str, str] | None = None
+
+
+def nearest_postcode(lat: float, lon: float) -> tuple[str, str] | None:
+    """The (PLZ, place) whose centroid is closest to a point.
+
+    A linear scan over ~3,400 rows, which is microseconds and runs once per
+    search area, not per listing -- not worth a spatial index.
+    """
+    global _plz_names
+    postcodes = _load()[0]
+    if not postcodes:
+        return None
+    if _plz_names is None:
+        names: dict[str, str] = {}
+        try:
+            with _DATA_FILE.open(encoding="utf-8") as fh:
+                for row in csv.DictReader(l for l in fh if not l.startswith("#")):
+                    names.setdefault(row["plz"], (row.get("place") or "").strip())
+        except FileNotFoundError:
+            pass
+        _plz_names = names
+    best = min(
+        postcodes.items(),
+        key=lambda item: haversine_km(lat, lon, item[1][0], item[1][1]),
+    )
+    return best[0], _plz_names.get(best[0], "")
+
+
 def get_origin() -> tuple[float, float]:
     """Configured home coordinates, falling back to Zurich HB."""
     try:

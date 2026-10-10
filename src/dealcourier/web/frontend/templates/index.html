@@ -8,6 +8,11 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet">
+    <!-- Leaflet for the Homes map. Pinned with SRI; if cdnjs is unreachable the
+         map says so and the list view keeps working. -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"
+          integrity="sha512-h9FcoyWjHcOcmEVkxOfTLnmZFWIH0iZhZT1H2TbOq55xssQGEJHEaIm+PgoUaZbRvQTNTluNOEfb1ZRy6D3BOw=="
+          crossorigin="anonymous" referrerpolicy="no-referrer">
     <link rel="stylesheet" href="/static/css/themes.css?v=__STATIC_VERSION__">
     <link rel="stylesheet" href="/static/css/app.css?v=__STATIC_VERSION__">
     <script>
@@ -32,6 +37,11 @@
             <button class="nav-item on" data-screen="deals" onclick="go('deals')">
                 <span class="label">Deals</span>
                 <span class="nav-count live" id="nav-deals"></span>
+            </button>
+
+            <button class="nav-item" data-screen="homes" onclick="go('homes')">
+                <span class="label">Homes</span>
+                <span class="nav-count" id="nav-homes"></span>
             </button>
 
             <button class="nav-item" data-screen="hunts" onclick="go('hunts')">
@@ -79,6 +89,33 @@
         <div class="detail" id="deal-detail"></div>
     </section>
 
+    <!-- ─── 1b · Homes ────────────────────────────────────── -->
+    <section class="screen" id="screen-homes">
+        <div class="queue">
+            <div class="queue-head">
+                <div class="queue-title">
+                    <h1 class="screen-title">Homes</h1>
+                    <span class="count" id="home-count"></span>
+                    <div class="seg" role="tablist" aria-label="View">
+                        <button class="chip" id="home-view-list" onclick="setHomeView('list')">List</button>
+                        <button class="chip" id="home-view-map" onclick="setHomeView('map')">Map</button>
+                    </div>
+                </div>
+                <div class="queue-tools">
+                    <input type="search" class="round" id="home-search"
+                           placeholder="Search title, text, place, postcode"
+                           aria-label="Search homes">
+                    <button class="btn sm" id="home-filter-btn" onclick="toggleHomeFilters()"
+                            aria-expanded="false">Filters <span id="home-filter-count"></span></button>
+                </div>
+            </div>
+            <div id="home-filters" hidden></div>
+            <div class="queue-list" id="home-list"></div>
+            <div class="home-map-wrap" id="home-map-wrap" hidden><div id="home-map"></div></div>
+        </div>
+        <div class="detail" id="home-detail"></div>
+    </section>
+
     <!-- ─── 2 · Hunts ─────────────────────────────────────── -->
     <section class="screen" id="screen-hunts">
         <div style="flex:1;min-width:0;display:flex;flex-direction:column" id="hunts-root"></div>
@@ -109,12 +146,18 @@
     <div class="modal" id="modal" role="dialog" aria-modal="true"></div>
 </div>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"
+        integrity="sha512-puJW3E/qXDqYp9IfhAI54BJEaWIfloJ7JWs7OeD5i6ruC9JZL1gERT1wjtwXFlh7CjE7ZJ+/vcRZRkIYIb6p4g=="
+        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script src="/static/js/core.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/utils.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/charts.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/rail.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/deals.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/homes.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/homemap.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/hunts.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/homehunt.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/engine.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/settings.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/main.js?v=__STATIC_VERSION__"></script>

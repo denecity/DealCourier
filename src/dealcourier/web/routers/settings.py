@@ -83,6 +83,67 @@ def update_deal_filters(data: DealFilters):
     return {"filters": data.filters}
 
 
+@router.get("/home-filters")
+def get_home_filters():
+    return {"filters": app_settings.get_home_filters()}
+
+
+@router.put("/home-filters")
+def update_home_filters(data: DealFilters):
+    try:
+        app_settings.set_home_filters(data.filters)
+    except Exception as e:
+        return {"error": str(e)}
+    return {"filters": data.filters}
+
+
+class MailAlertSettings(BaseModel):
+    user: str | None = None
+    # Write-only, like the webhook: never returned, "" clears it.
+    password: str | None = None
+
+
+@router.get("/mail-alerts")
+def get_mail_alerts():
+    """The alert mailbox: whether it is set up and what the last poll did.
+    The app password is never returned, only whether one is stored."""
+    from dealcourier.realestate import mailalerts
+
+    return mailalerts.status()
+
+
+@router.put("/mail-alerts")
+def update_mail_alerts(data: MailAlertSettings):
+    from dealcourier.config import set_config_value
+
+    if data.user is not None:
+        user = data.user.strip()
+        if user and "@" not in user:
+            return {"error": "That does not look like an email address."}
+        set_config_value("mail_alert_user", user)
+    if data.password is not None:
+        # Google shows app passwords in groups of four; the spaces are not
+        # part of the password.
+        set_config_value("mail_alert_password", data.password.replace(" ", "").strip())
+    return get_mail_alerts()
+
+
+@router.post("/mail-alerts/test")
+def test_mail_alerts():
+    """Log in and count recent alert emails. Imports nothing."""
+    from dealcourier.realestate import mailalerts
+
+    return mailalerts.test_connection()
+
+
+@router.post("/mail-alerts/poll")
+def poll_mail_alerts():
+    """Import new alert emails now instead of waiting for the next poll."""
+    from dealcourier.realestate import mailalerts
+
+    return mailalerts.poll()
+
+
 class NotificationSettings(BaseModel):
     enabled: bool | None = None
     # Write-only. Never returned by GET; sending "" clears it.
@@ -230,6 +291,24 @@ CONFIG_GROUPS = [
         ],
     },
     {
+        "title": "Real estate",
+        "blurb": "Property hunts: sources, the location report and photo analysis.",
+        "fields": [
+            {"key": "vision_model", "label": "Photo analysis model", "type": "text",
+             "hint": "A vision-capable model on the same backend, e.g. "
+                     "google/gemini-2.5-flash. Empty turns photo analysis off."},
+            {"key": "image_analysis_max_images", "label": "Photos per listing",
+             "type": "int",
+             "hint": "Sent in one call. More photos cost more tokens per listing."},
+            {"key": "geo_lookups_enabled", "label": "Location report", "type": "bool",
+             "hint": "Noise, transit class, commutes and building data from free "
+                     "federal and OpenStreetMap services."},
+            {"key": "flatfox_delay_seconds", "label": "flatfox delay (s)", "type": "float"},
+            {"key": "realadvisor_delay_seconds", "label": "RealAdvisor delay (s)",
+             "type": "float"},
+        ],
+    },
+    {
         "title": "Logging",
         "fields": [
             {"key": "log_level", "label": "Log level", "type": "text",
@@ -303,6 +382,11 @@ class ShopSettings(BaseModel):
     tutti: bool = True
     ricardo: bool = True
     anibis: bool = True
+    flatfox: bool = True
+    realadvisor: bool = True
+    comparis: bool = True
+    homegate: bool = True
+    immoscout24: bool = True
 
 
 @router.put("/shops")

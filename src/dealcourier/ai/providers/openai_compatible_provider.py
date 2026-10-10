@@ -117,6 +117,7 @@ class OpenAICompatibleProvider(BaseProvider):
         model: str,
         max_tokens: int,
         timeout: int | None = None,
+        images: list[str] | None = None,
     ) -> str | None:
         if not self._api_key:
             logger.error("api_key not configured")
@@ -134,12 +135,20 @@ class OpenAICompatibleProvider(BaseProvider):
         # compatible backends honour response_format={"type":"json_object"}; the
         # ones that don't simply ignore the field, so it's safe to send always.
         wants_json = "JSON" in (system or "") or "JSON" in (user_content or "")
+        # Plain string content unless there are images: the content-array form
+        # is the standard vision format, but a few text-only backends reject
+        # it outright, so it is only used when it has to be.
+        user_message: str | list = user_content
+        if images:
+            user_message = [{"type": "text", "text": user_content}] + [
+                {"type": "image_url", "image_url": {"url": url}} for url in images
+            ]
         body = {
             "model": model,
             "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": user_content},
+                {"role": "user", "content": user_message},
             ],
         }
         if wants_json:

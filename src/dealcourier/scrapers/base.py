@@ -34,6 +34,17 @@ class RawListing:
     # search_multiple(); individual search() implementations don't set it.
     search_term: str | None = None
 
+    # ─── Property listings only ─────────────────────────────
+    # Left at None by every goods scraper. `property_details` being set is what
+    # marks a listing as a home rather than an item.
+    latitude: float | None = None
+    longitude: float | None = None
+    geo_precision: str | None = None
+    rooms: float | None = None
+    living_area_m2: float | None = None
+    image_urls: list[str] | None = None
+    property_details: dict | None = None
+
 
 class BaseScraper(ABC):
     """Abstract base class for marketplace scrapers.
@@ -77,6 +88,22 @@ class BaseScraper(ABC):
         if match:
             return int(match.group(1))
         return None
+
+    @staticmethod
+    def localized_text(node: dict) -> tuple[str, str]:
+        """Pull (title, body) out of a tutti/anibis listing node.
+
+        Both sites moved these two fields into a nested `localization` object,
+        anibis first and tutti some weeks later. The old top-level keys are
+        still read as a fallback, so a rollback on their side cannot break us a
+        second time. Shared for the same reason parse_price is: the two run the
+        same GraphQL schema, and one lookup in one place is what stops them
+        drifting apart.
+        """
+        localization = node.get("localization") or {}
+        title = localization.get("title") or node.get("title") or ""
+        body = localization.get("body") or node.get("body") or ""
+        return title, body
 
     @abstractmethod
     def search(self, term: str) -> list[RawListing]:

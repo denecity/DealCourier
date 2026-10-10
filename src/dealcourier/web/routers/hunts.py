@@ -30,7 +30,7 @@ router = APIRouter(tags=["hunts"])
 PREFILTER_PREFIX = "Prefiltered%"
 
 
-def _diagnose(totals: dict, enabled: bool) -> dict:
+def _diagnose(totals: dict, enabled: bool, kind: str = "goods") -> dict:
     """One sentence saying what to do about this hunt, plus a severity.
 
     Severity maps to the design's accent semantics: mint = fine, peach =
@@ -46,13 +46,17 @@ def _diagnose(totals: dict, enabled: bool) -> dict:
     relevance = totals["relevant"] / judged
     if relevance < 0.3:
         share = round((1 - relevance) * 100)
+        fix = ("check the categories and search areas" if kind == "property"
+               else "the search terms need work")
         return {
-            "text": f"{share}% wrong product — the search terms need work",
+            "text": f"{share}% wrong product — {fix}",
             "severity": "bad",
         }
     if totals["relevant_not_passed"] > max(totals["passed"] * 3, 10):
+        lead = "Right homes" if kind == "property" else "Terms working"
+        bar = "score bar high" if kind == "property" else "thresholds tight"
         return {
-            "text": f"Terms working · thresholds tight · "
+            "text": f"{lead} · {bar} · "
                     f"{totals['relevant_not_passed']} near misses",
             "severity": "warn",
         }
@@ -128,6 +132,7 @@ def list_hunts():
                 "new_last_run": last_new.get(item.id, 0),
                 "id": item.id,
                 "name": item.name,
+                "kind": item.kind or "goods",
                 "enabled": item.enabled,
                 "marketplaces": item.platforms or [],
                 "new": last_new.get(item.id, 0),
@@ -139,7 +144,7 @@ def list_hunts():
                 "median_factor": round(row[8], 2) if row and row[8] else None,
                 "min_value_factor": item.min_value_factor,
                 "last_run": last_run.isoformat() if last_run else None,
-                "diagnosis": _diagnose(totals, item.enabled),
+                "diagnosis": _diagnose(totals, item.enabled, item.kind or "goods"),
             })
         return result
     finally:
@@ -191,11 +196,14 @@ def hunt_daily(hunt_id: int, days: int = Query(14, ge=1, le=90)):
 class TriageAction(BaseModel):
     shortlisted: bool | None = None
     dismissed: bool | None = None
+    # True: take a passed listing out of "passed" without hiding or deleting
+    # it. False: undo that, restoring the model's pass.
+    unpassed: bool | None = None
 
 
 @router.post("/listings/{listing_id}/triage")
 def triage_listing(listing_id: int, data: TriageAction):
-    """Shortlist or dismiss a deal.
+    """Shortlist, dismiss or unpass a deal.
 
     Two separate booleans rather than one tri-state, because they are not
     opposites: dismissing something you already shortlisted is a real sequence,
@@ -217,12 +225,22 @@ def triage_listing(listing_id: int, data: TriageAction):
             if data.dismissed:
                 listing.shortlisted = False
                 listing.shortlisted_at = None
+        if data.unpassed is True and listing.passed_filters:
+            listing.passed_filters = False
+            listing.unpassed_at = utc_now()
+        elif data.unpassed is False and listing.unpassed_at is not None:
+            # Only an unpass can be undone. A listing the model itself failed
+            # is not promoted to passed from here.
+            listing.passed_filters = True
+            listing.unpassed_at = None
 
         session.commit()
         return {
             "id": listing.id,
             "shortlisted": bool(listing.shortlisted),
             "dismissed": listing.dismissed_at is not None,
+            "passed": bool(listing.passed_filters),
+            "unpassed": listing.unpassed_at is not None,
         }
     except Exception as e:
         session.rollback()

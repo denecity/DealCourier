@@ -98,6 +98,33 @@ def _run_migrations(engine) -> None:
          "ALTER TABLE search_items ADD COLUMN term_tail_min_yield FLOAT"),
         ("search_items", "term_min_runs_before_trimming",
          "ALTER TABLE search_items ADD COLUMN term_min_runs_before_trimming INTEGER"),
+        ("listings", "unpassed_at",
+         "ALTER TABLE listings ADD COLUMN unpassed_at DATETIME"),
+        # Property hunts. Every existing hunt is a goods hunt.
+        ("search_items", "kind",
+         "ALTER TABLE search_items ADD COLUMN kind VARCHAR DEFAULT 'goods'"),
+        ("search_items", "property_criteria",
+         "ALTER TABLE search_items ADD COLUMN property_criteria JSON"),
+        # Property listings. NULL for every goods listing, so no defaults.
+        *[
+            ("listings", column, f"ALTER TABLE listings ADD COLUMN {column} {sql_type}")
+            for column, sql_type in (
+                ("latitude", "FLOAT"), ("longitude", "FLOAT"),
+                ("geo_precision", "VARCHAR"), ("rooms", "FLOAT"),
+                ("living_area_m2", "FLOAT"), ("image_urls", "JSON"),
+                ("property_details", "JSON"), ("geo_report", "JSON"),
+                ("market", "JSON"), ("image_analysis", "JSON"),
+                ("image_hash", "VARCHAR"), ("score", "FLOAT"),
+                ("duplicate_of_id", "INTEGER REFERENCES listings(id) ON DELETE SET NULL"),
+            )
+        ],
+    ]
+
+    # Indexes the map and the comparables query lean on. IF NOT EXISTS makes
+    # these idempotent, so they run on every start like the column checks.
+    indexes = [
+        "CREATE INDEX IF NOT EXISTS ix_listings_geo ON listings (latitude, longitude)",
+        "CREATE INDEX IF NOT EXISTS ix_listings_search_item ON listings (search_item_id)",
     ]
 
     dropped_tables = ["log_entries"]
@@ -116,6 +143,17 @@ def _run_migrations(engine) -> None:
                     conn.execute(text(sql))
                     conn.commit()
                     logger.info(f"Migration: added column {table}.{column}")
+
+        for sql in indexes:
+            # A very old schema can lack an indexed column (search_item_id
+            # predates the migration list). An index is an optimisation, so
+            # its absence is logged, never fatal.
+            try:
+                conn.execute(text(sql))
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                logger.warning(f"Migration: skipped index ({e.__class__.__name__}): {sql}")
 
         for table in dropped_tables:
             if table in insp.get_table_names():

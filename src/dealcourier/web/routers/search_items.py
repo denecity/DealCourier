@@ -7,6 +7,9 @@ from sqlalchemy import select
 from dealcourier.ai.generation import generate_search_item_draft, generate_search_terms
 from dealcourier.db.engine import get_session
 from dealcourier.db.models import SearchItem, SearchTermStat
+from dealcourier.distance import get_origin, nearest_postcode
+from dealcourier.realestate.criteria import Criteria
+from dealcourier.settings import GOODS_PLATFORMS, PROPERTY_PLATFORMS
 from dealcourier.scheduler import term_scoring
 from dealcourier.timeutil import utc_now
 from dealcourier.web import generation_jobs
@@ -17,6 +20,9 @@ router = APIRouter(tags=["search-items"])
 class SearchItemCreate(BaseModel):
     name: str
     enabled: bool = True
+    # "goods" or "property"; see docs/real-estate-spec.md.
+    kind: str = "goods"
+    property_criteria: dict | None = None
     platforms: list[str] = ["tutti"]
     search_terms_specific_prompt: str | None = None
     search_terms_general_prompt: str | None = None
@@ -44,6 +50,7 @@ class SearchItemCreate(BaseModel):
 class SearchItemUpdate(BaseModel):
     name: str | None = None
     enabled: bool | None = None
+    property_criteria: dict | None = None
     platforms: list[str] | None = None
     search_terms_specific_prompt: str | None = None
     search_terms_general_prompt: str | None = None
@@ -80,14 +87,39 @@ def list_search_items():
         session.close()
 
 
+def _normalise_property(kind: str, platforms: list[str], criteria: dict | None):
+    """Clean criteria through the same parser the scheduler uses, so what is
+    stored is exactly what will run, and keep a hunt's platforms to the ones
+    that serve its kind."""
+    allowed = PROPERTY_PLATFORMS if kind == "property" else GOODS_PLATFORMS
+    platforms = [p for p in platforms if p in allowed] or (
+        ["flatfox", "realadvisor"] if kind == "property" else ["tutti"])
+    if kind != "property":
+        return platforms, None
+    return platforms, Criteria.from_dict(criteria).to_dict()
+
+
 @router.post("/search-items")
 def create_search_item(data: SearchItemCreate):
     session = get_session()
     try:
+        kind = data.kind if data.kind in ("goods", "property") else "goods"
+        platforms, criteria = _normalise_property(kind, data.platforms, data.property_criteria)
+        if criteria is not None and not criteria["areas"]:
+            # A home hunt without an area searches nothing. Start around the
+            # configured home postcode; the editor opens straight onto it.
+            lat, lon = get_origin()
+            place = nearest_postcode(lat, lon)
+            criteria["areas"] = [{
+                "label": place[1] if place and place[1] else "Home",
+                "lat": lat, "lon": lon, "radius_km": 4.0, "realadvisor_slug": None,
+            }]
         item = SearchItem(
             name=data.name,
             enabled=data.enabled,
-            platforms=data.platforms,
+            kind=kind,
+            property_criteria=criteria,
+            platforms=platforms,
             search_terms_specific_prompt=data.search_terms_specific_prompt,
             search_terms_general_prompt=data.search_terms_general_prompt,
             search_terms_specific_count=data.search_terms_specific_count,
@@ -281,7 +313,20 @@ def update_search_item(item_id: int, data: SearchItemUpdate):
         if item is None:
             return {"error": "Not found"}
 
-        for field, value in data.model_dump(exclude_unset=True).items():
+        changes = data.model_dump(exclude_unset=True)
+        kind = item.kind or "goods"
+        if "platforms" in changes or "property_criteria" in changes:
+            platforms, criteria = _normalise_property(
+                kind,
+                changes.get("platforms", item.platforms or []),
+                changes.get("property_criteria", item.property_criteria),
+            )
+            changes["platforms"] = platforms
+            if kind == "property":
+                changes["property_criteria"] = criteria
+            else:
+                changes.pop("property_criteria", None)
+        for field, value in changes.items():
             setattr(item, field, value)
         item.updated_at = utc_now()
 
@@ -348,6 +393,8 @@ def _item_to_dict(item: SearchItem) -> dict:
         "id": item.id,
         "name": item.name,
         "enabled": item.enabled,
+        "kind": item.kind or "goods",
+        "property_criteria": item.property_criteria,
         "platforms": item.platforms,
         "search_terms_specific_prompt": item.search_terms_specific_prompt,
         "search_terms_general_prompt": item.search_terms_general_prompt,

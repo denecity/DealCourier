@@ -377,6 +377,10 @@ tr:last-child td { border-bottom: none; }
     background: var(--rail); border-top: 1px solid var(--line);
 }
 .actions .keys { margin-left: auto; font-size: 11px; color: var(--faint); }
+/* Four triage buttons no longer fit a narrow detail pane on one line. The
+   bar wraps; a label broken across two lines inside a pill does not. */
+.actions { flex-wrap: wrap; row-gap: 8px; }
+.actions .btn { white-space: nowrap; }
 
 /* ─── Hunts ────────────────────────────────────────────── */
 
@@ -640,3 +644,194 @@ tr:last-child td { border-bottom: none; }
 .hbar .ht { flex: 1; height: 8px; background: var(--well); border-radius: 3px; overflow: hidden; }
 .hbar .ht > i { display: block; height: 100%; border-radius: 3px; }
 .hbar .hv { flex: 0 0 40px; text-align: right; color: var(--dim); }
+
+/* ─── Homes ────────────────────────────────────────────────
+   Same queue/detail split as Deals. The map replaces the list in the left
+   column and widens it: on a map, room to see the neighbourhood matters more
+   than room to read. */
+
+#screen-homes { display: none; }
+#screen-homes.on { display: flex; }
+#screen-homes.map-mode .queue { flex: 1 1 58%; }
+#screen-homes.map-mode .detail { flex: 1 1 42%; }
+
+.queue-title .seg { margin-left: auto; display: flex; gap: 5px; }
+.home-map-wrap { flex: 1; min-height: 0; position: relative; border-top: 1px solid var(--line); }
+.home-map-wrap[hidden] { display: none; }
+#home-map { position: absolute; inset: 0; background: var(--well); }
+
+.thumb.wide { width: 72px; flex-basis: 72px; height: 54px; }
+.pill.score { min-width: 30px; text-align: center; font-weight: 700; }
+.pill.kind { font-size: 10px; padding: 1px 7px; vertical-align: 2px; color: var(--sky); border-color: var(--sky); }
+
+.hero .v.good { color: var(--mint); }
+.hero .v.warn { color: var(--peach); }
+.hero .v.bad  { color: var(--rose); }
+
+/* Gallery: one large photo with paging, a strip of every photo below. */
+.gallery { margin-bottom: 20px; }
+.g-stage { position: relative; }
+.g-main {
+    display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover;
+    border-radius: 10px; background: var(--well);
+}
+.g-main.blank {
+    background: repeating-linear-gradient(45deg, var(--well) 0 8px, var(--card) 8px 16px);
+}
+.g-nav {
+    position: absolute; top: 50%; transform: translateY(-50%);
+    width: 36px; height: 36px; border-radius: 50%; border: none; cursor: pointer;
+    background: rgba(0, 0, 0, .45); color: var(--on-photo); font-size: 22px; line-height: 1;
+}
+.g-nav.prev { left: 10px; }
+.g-nav.next { right: 10px; }
+.g-nav:hover { background: rgba(0, 0, 0, .7); }
+.g-count {
+    position: absolute; right: 10px; bottom: 10px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(0, 0, 0, .55); color: var(--on-photo); font-size: 11px;
+}
+.g-strip { display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; padding-bottom: 4px; }
+.g-strip img {
+    flex: 0 0 64px; height: 46px; object-fit: cover; border-radius: 5px;
+    cursor: pointer; opacity: .6; border: 2px solid transparent;
+}
+.g-strip img:hover { opacity: 1; }
+.g-strip img.on { opacity: 1; border-color: var(--mint); }
+
+.facts {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 10px 18px; margin: 18px 0 6px; font-size: 12.5px;
+}
+.facts > div { display: flex; flex-direction: column; gap: 2px; }
+.procon { margin-top: 14px; }
+
+.home-cards {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px; margin-top: 18px;
+}
+.home-cards h3 { margin-bottom: 10px; }
+.mini-card { padding: 16px 18px 18px; display: flex; flex-direction: column; }
+.mini-map { flex: 1; min-height: 230px; border-radius: 8px; overflow: hidden; background: var(--well); }
+
+.loc-row {
+    display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    padding: 5px 0; border-bottom: 1px solid var(--line-row); font-size: 12.5px;
+}
+.loc-row:last-child { border-bottom: none; }
+.loc-row > span:first-child { flex: 0 0 150px; color: var(--sec); }
+.loc-row b { font-weight: 700; }
+.loc-row b small { font-weight: 500; color: var(--dim); }
+.loc-row small { font-size: 11px; }
+.loc-row b.good { color: var(--mint); }
+.loc-row b.warn { color: var(--peach); }
+.loc-row b.bad  { color: var(--rose); }
+
+/* Noise: a 35-75 dB track with the WHO guideline and the Swiss limit marked,
+   because a bare decibel figure means nothing without a reference. */
+.noise-track {
+    position: relative; height: 6px; margin: 6px 0 2px; border-radius: 999px;
+    background: linear-gradient(90deg, rgba(var(--mint-rgb), .5), rgba(var(--peach-rgb), .5) 55%, rgba(var(--rose-rgb), .6));
+}
+.noise-track i {
+    position: absolute; top: -4px; width: 4px; height: 14px; margin-left: -2px;
+    border-radius: 2px; background: var(--ink);
+}
+.noise-track .mark { position: absolute; top: -3px; width: 1px; height: 12px; background: var(--sec); }
+.noise-track .mark.limit { background: var(--rose); }
+.noise-scale { display: flex; justify-content: space-between; font-size: 10px; color: var(--faint); margin-bottom: 4px; }
+
+/* Market position: middle half of comparables as a band, median as a tick,
+   this listing as a dot. */
+.iqr { position: relative; height: 14px; margin: 12px 0 2px; border-radius: 999px; background: var(--well); }
+.iqr .band { position: absolute; top: 3px; bottom: 3px; border-radius: 999px; background: rgba(var(--peri-rgb), .35); }
+.iqr .med { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--peri); }
+.iqr .own {
+    position: absolute; top: 1px; width: 12px; height: 12px; margin-left: -6px;
+    border-radius: 50%; border: 2px solid var(--card);
+}
+.iqr .own.good { background: var(--mint); }
+.iqr .own.bad  { background: var(--rose); }
+
+.hbar .ht > i.good { background: var(--mint); }
+.hbar .ht > i.bad  { background: var(--rose); }
+.hbar .ht > i:not(.good):not(.bad) { background: var(--peri); }
+.flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+/* Number filters: a compact grid instead of sliders. Rent bounds and commute
+   minutes are numbers you already know, not something to discover by dragging. */
+.fnums { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; }
+.fnum { display: flex; flex-direction: column; gap: 5px; }
+.fnum-in { display: flex; align-items: center; gap: 6px; }
+.fnum-in input { width: 100%; min-width: 0; }
+.fnum-in small { color: var(--dim); font-size: 11px; white-space: nowrap; }
+
+/* Map chrome */
+.map-legend {
+    background: var(--card); color: var(--sec); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font-size: 11px; line-height: 1.6; max-width: 230px;
+}
+.map-legend i {
+    display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    margin-right: 6px; vertical-align: -1px;
+}
+.price-scale { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+.price-scale b {
+    flex: 1; height: 6px; border-radius: 999px;
+    background: linear-gradient(90deg, var(--mint), var(--peach), var(--rose));
+}
+.star-marker { background: none; border: none; cursor: pointer; }
+.star-marker svg { display: block; filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, .45)); transition: transform .12s; }
+.star-marker:hover svg { transform: scale(1.12); }
+/* Selected: same ink outline the circles get, plus a little growth. */
+.star-marker.on svg { transform: scale(1.25); }
+.star-marker.on path { stroke: var(--ink); stroke-width: 2.2; }
+.legend-star { width: 12px; height: 12px; margin-right: 5px; vertical-align: -2px; }
+.anchor-icon { background: none; border: none; white-space: nowrap; }
+.anchor-icon span { color: var(--peach); font-size: 18px; text-shadow: 0 0 3px var(--bg); }
+.anchor-icon b {
+    margin-left: 2px; padding: 1px 6px; border-radius: 4px; font-size: 11px;
+    background: var(--card); color: var(--ink); border: 1px solid var(--line);
+}
+.leaflet-container { font: inherit; }
+/* Leaflet 1.9 blends every tile with plus-lighter to hide seams between base
+   tiles. On an overlay that adds the noise colours to an almost white map and
+   they vanish, so overlays blend normally. */
+.leaflet-container .overlay-tiles img.leaflet-tile { mix-blend-mode: normal; }
+.leaflet-control-layers, .leaflet-bar a { background: var(--card); color: var(--ink); border-color: var(--line); }
+.leaflet-control-layers-expanded { color: var(--sec); }
+.leaflet-tooltip { background: var(--card); color: var(--ink); border-color: var(--line); }
+
+/* Home-hunt editor */
+.place-search { position: relative; margin-top: 8px; }
+.place-search input { width: 100%; }
+.place-results {
+    position: absolute; z-index: 1000; left: 0; right: 0; top: calc(100% + 4px);
+    background: var(--card); border: 1px solid var(--edge-2); border-radius: 8px;
+    max-height: 240px; overflow-y: auto;
+}
+.place-results[hidden] { display: none; }
+.place-results button {
+    display: block; width: 100%; text-align: left; padding: 8px 12px;
+    background: none; border: none; color: var(--body); cursor: pointer; font: inherit; font-size: 12.5px;
+}
+.place-results button:hover { background: var(--well); color: var(--ink); }
+.place-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 12.5px; }
+.place-row > input:first-of-type { flex: 1 1 180px; }
+.anchor-star { color: var(--peach); }
+.editor-map { height: 320px; margin-top: 14px; border-radius: 8px; overflow: hidden; background: var(--well); }
+
+.kind-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.kind-option {
+    display: flex; flex-direction: column; gap: 6px; text-align: left; cursor: pointer;
+    padding: 14px; border-radius: 10px; border: 1px solid var(--edge-2);
+    background: var(--well); color: var(--body); font: inherit;
+}
+.kind-option b { font-size: 15px; color: var(--ink); }
+.kind-option span { font-size: 12px; color: var(--sec); line-height: 1.5; }
+.kind-option:hover { border-color: var(--mint); }
+
+@media (max-width: 900px) {
+    #screen-homes.map-mode .queue { flex-basis: 100%; }
+    .kind-pick { grid-template-columns: 1fr; }
+    .loc-row > span:first-child { flex-basis: 100%; }
+}

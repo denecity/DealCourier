@@ -69,11 +69,38 @@ def _summary_line(listing: Listing) -> str:
     Unknown values are omitted rather than printed as "N/A" -- a placeholder
     costs the same space as a real number and carries none.
     """
+    if listing.property_details is not None:
+        return _property_line(listing)
     parts = [f"**{listing.price} CHF**" if listing.price else "**Free**"]
     if listing.value_factor:
         parts.append(f"{listing.value_factor:.1f}x value")
     if listing.distance_km is not None:
         parts.append(f"{listing.distance_km:.0f} km")
+    return "  ·  ".join(parts)
+
+
+def _property_line(listing: Listing) -> str:
+    """Homes: rent, size, the score, and the one commute that matters most.
+
+    The commute beats the value factor here: whether a flat is worth a call
+    is decided first by where it is, and the factor is one tap away.
+    """
+    details = listing.property_details or {}
+    unit = " CHF/mo" if details.get("offer_type") == "rent" else " CHF"
+    parts = [f"**{listing.price:,}{unit}**".replace(",", "'")]
+    if listing.rooms:
+        parts.append(f"{listing.rooms:g} rooms")
+    if listing.living_area_m2:
+        parts.append(f"{listing.living_area_m2:g} m²")
+    if listing.score is not None:
+        parts.append(f"score {listing.score:.0f}")
+    commutes = [c for c in ((listing.geo_report or {}).get("commutes") or [])
+                if c.get("minutes") is not None]
+    if commutes:
+        best = min(commutes, key=lambda c: c["minutes"])
+        parts.append(f"{best['label']} {best['minutes']} min")
+    if listing.location:
+        parts.append(listing.location)
     return "  ·  ".join(parts)
 
 
@@ -89,8 +116,10 @@ def send_listing_notification(listing: Listing) -> bool:
 
     webhook = DiscordWebhook(url=webhook_for(listing))
 
-    # Color based on value factor
-    if listing.value_factor and listing.value_factor >= 2.0:
+    # Color based on value factor (score, for homes)
+    if listing.score is not None:
+        color = "2ecc71" if listing.score >= 80 else "f39c12" if listing.score >= 65 else "3498db"
+    elif listing.value_factor and listing.value_factor >= 2.0:
         color = "2ecc71"  # Green - great deal
     elif listing.value_factor and listing.value_factor >= 1.5:
         color = "f39c12"  # Yellow/orange - good deal
