@@ -1,348 +1,275 @@
-// Settings: global configuration only. One scrolling column, no subtabs —
-// there isn't enough here to justify them.
+// Settings: what is global, or yours rather than a hunt's -- your places, your alert devices, the alert mailbox, the marketplaces, the AI backend and
+// the rest of config.yaml. Everything a single hunt decides lives on it.
 //
-// Everything that belongs to a single hunt (thresholds, term scoring, the
-// notify channel) lives on that hunt, not here.
+// No Save button: every control writes its own field, so what is on screen
+// is what is in config.yaml. Secrets are write-only: saved when you leave
+// the field, never shown again.
 
-let configSchema = null;
-let modelList = { models: [], from_provider: false };
+let modelList = { models: [] };
 
-// Which config keys are model ids. They get a dropdown of what the provider
-// actually offers with its price, rather than a text box you have to know the
-// exact string for.
-const MODEL_KEYS = ['default_model', 'terms_model', 'search_item_model'];
+// Config keys that are model ids get a dropdown of what the provider offers.
+const MODEL_KEYS = ['default_model', 'terms_model', 'search_item_model', 'vision_model'];
 
 async function renderSettings() {
-    const el = document.getElementById('settings-root');
-    const [notif, shops, schema, models, mail] = await Promise.all([
-        (await fetch(API + '/api/notifications')).json(),
-        (await fetch(API + '/api/shops')).json(),
-        (await fetch(API + '/api/settings/schema')).json(),
-        (await fetch(API + '/api/models')).json(),
-        (await fetch(API + '/api/mail-alerts')).json(),
-    ]);
-    configSchema = schema;
-    modelList = models;
-
-    el.innerHTML =
-        '<h1 class="screen-title" style="margin-bottom:16px">Settings</h1>'
-        + notificationsCard(notif)
-        + mailAlertsCard(mail)
-        + marketplacesCard(shops)
-        + schema.groups.map(configCard).join('')
-        + appearanceCard()
-        + '<div class="row" style="margin-top:16px">'
-        + '<span id="settings-msg" class="muted" role="status" aria-live="polite">'
-        + 'Changes save as you make them.</span>'
-        + '</div>';
+    const [notif, shops, schema, models, mail, places, sub] = await Promise.all(
+        ['/notifications', '/shops', '/settings/schema', '/models', '/mail-alerts', '/places'].map(p => api(p))
+            .concat([alertSubscription().catch(() => null)]));
+    if (route.screen !== 'settings') return;
+    modelList = models.error ? { models: [] } : models;
+    document.getElementById('main').innerHTML = '<div class="page settings-col">'
+        + '<h1 class="screen-title">Settings</h1>' + placesCard2(places)
+        + alertsCard(notif, sub) + mailCard(mail) + shopsCard(shops)
+        + (schema.groups || []).map(configCard).join('') + appearanceCard() + accessCard()
+        + '<p id="settings-msg" class="muted" role="status" aria-live="polite">Changes save as you make them.</p></div>';
 }
-
-// ─── Saving ────────────────────────────────────────────────
-// There is no Save button. Every control writes its own field, so what is on
-// screen is what is in config.yaml -- a form that needed a separate Save could
-// be left showing values that were never applied.
-
-let settingsSaveTimers = {};
 
 function settingsStatus(text, bad) {
-    const msg = document.getElementById('settings-msg');
-    if (!msg) return;
-    msg.textContent = text;
-    msg.className = bad ? 'diag bad' : 'muted';
+    const el = document.getElementById('settings-msg');
+    if (!el) return;
+    el.textContent = text;
+    el.className = bad ? 'diag bad' : 'muted';
 }
 
-// Typed-into fields debounce; a toggle or a dropdown writes at once. Each key
-// keeps its own timer so editing two fields quickly cannot drop the first.
-function saveConfigValue(key, value, debounceMs) {
-    clearTimeout(settingsSaveTimers[key]);
-    settingsSaveTimers[key] = setTimeout(async () => {
-        settingsStatus('Saving…');
-        try {
-            const res = await (await fetch(API + '/api/settings/config', {
-                method: 'PUT', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ values: { [key]: value } }),
-            })).json();
-            settingsStatus(res.error ? 'Failed: ' + res.error : 'Saved.', !!res.error);
-        } catch (e) {
-            settingsStatus('Failed: ' + e.message, true);
-        }
-    }, debounceMs || 0);
-}
-
-// Reads the live value off the control, so one handler serves every type.
-function configChanged(key, type, el) {
-    let value;
-    if (type === 'bool') value = el.classList.contains('on');
-    else if (type === 'int' || type === 'float') {
-        if (el.value === '') return;             // mid-edit, not a value yet
-        value = type === 'int' ? parseInt(el.value, 10) : parseFloat(el.value);
-        if (Number.isNaN(value)) return;
-    } else value = el.value.trim();
-
-    saveConfigValue(key, value, type === 'bool' || type === 'text' ? 0 : 600);
-}
-
-async function saveNotifications(body, label) {
+async function saving(path, method, body, label) {
     settingsStatus('Saving…');
-    try {
-        const res = await (await fetch(API + '/api/notifications', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-        })).json();
-        settingsStatus(res.error ? 'Failed: ' + res.error : label, !!res.error);
-    } catch (e) {
-        settingsStatus('Failed: ' + e.message, true);
-    }
+    const res = await api(path, method, body);
+    settingsStatus(res.error ? 'Failed: ' + res.error : label || 'Saved.', !!res.error);
+    return res;
 }
 
-function notificationsToggled(button) {
-    toggleSwitch(button);
-    saveNotifications({ enabled: button.classList.contains('on') }, 'Saved.');
+function card(title, badge, inner) {
+    return '<div class="card"><div class="row"><h3>' + title + '</h3>' + (badge ? '<span class="right">' + badge + '</span>' : '')
+        + '</div>' + inner + '</div>';
 }
 
-// The webhook saves on blur, never per keystroke: a debounced save would store
-// half-typed URLs, and this field overwrites a working credential.
-function webhookCommitted(input) {
-    const url = input.value.trim();
-    if (!url) return;
-    saveNotifications({ webhook_url: url }, 'Webhook saved.');
+function secretInput(id, saved, placeholder, onchange) {
+    return '<input type="password" id="' + id + '" autocomplete="new-password" placeholder="'
+        + (saved ? '•••••••• saved, type to replace' : esc(placeholder)) + '" onchange="' + onchange + '">';
+}
+
+function forget(input) {
     input.value = '';
-    input.placeholder = '•••••••• (saved — type to replace)';
+    input.placeholder = '•••••••• saved, type to replace';
 }
 
-function notificationsCard(n) {
-    const badge = !n.webhook_configured ? '<span class="pill bad">No webhook</span>'
-        : !n.enabled ? '<span class="pill warn">Disabled</span>'
-        : '<span class="pill good">Active</span>';
-
-    return '<div class="card"><div class="row"><h3>Notifications</h3>'
-        + '<span style="margin-left:auto"></span>' + badge + '</div>'
-        + '<p class="hint" style="margin-bottom:12px">Everything that passes a hunt '
-        + 'is sent. To get fewer alerts, tighten that hunt — there are no extra '
-        + 'gates here. Per-hunt channels live on each hunt.</p>'
-        + '<div class="field"><label for="set-webhook">Default Discord webhook</label>'
-        + '<input type="password" id="set-webhook" autocomplete="off" placeholder="'
-        + (n.webhook_configured ? '•••••••• (saved — type to replace)'
-                                : 'https://discord.com/api/webhooks/…') + '"'
-        + ' onchange="webhookCommitted(this)">'
-        + '<div class="hint">Saved when you leave the field. Stored in config.yaml '
-        + 'and never shown again.</div>'
-        + '</div>'
-        + '<div class="row">'
-        + '<button class="toggle' + (n.enabled ? ' on' : '') + '" id="set-notif-on"'
-        + ' role="switch" aria-checked="' + n.enabled + '" aria-label="Enable notifications"'
-        + ' onclick="notificationsToggled(this)"></button><span>Enabled</span>'
-        + '<button class="btn sm" onclick="sendTest()">Send test</button>'
-        + '<span id="notif-msg" class="muted"></span>'
-        + '</div></div>';
+// Everyone signed in has full access; what is left is the Claude connector
+// and leaving.
+function accessCard() {
+    return card('Access', '', '<div class="row">'
+        + '<button class="btn sm" onclick="newMcpLink()">MCP link for Claude</button>'
+        + '<a class="btn sm tertiary" href="/auth/logout">Sign out</a></div>');
 }
 
-function marketplacesCard(shops) {
-    return '<div class="card"><h3>Marketplaces</h3>'
-        + '<p class="hint" style="margin-bottom:10px">Globally enable or disable '
-        + 'scrapers. A hunt can narrow this further in its own settings.</p>'
-        + Object.keys(shops).map(m =>
-            '<div class="row" style="margin-top:9px">'
-            + '<button class="toggle dense' + (shops[m] ? ' on' : '') + '" role="switch"'
-            + ' aria-checked="' + shops[m] + '" aria-label="' + m + '"'
-            + ' onclick="toggleShop(\'' + m + '\', ' + !shops[m] + ')"></button>'
-            + '<span class="' + (shops[m] ? 'm-' + m : 'muted') + '">' + m + '</span>'
-            + '</div>').join('')
-        + '</div>';
+// The token is only ever shown here, once: the server keeps its hash.
+async function newMcpLink() {
+    if (me.has_mcp_token && !confirm('Issue a new MCP link? The old one stops working.')) return;
+    const res = await api('/me/mcp-token', 'POST');
+    me.has_mcp_token = true;
+    prompt('Your MCP connector URL. Add it as a custom connector in Claude; it is shown only once.', res.url);
 }
 
-function configCard(group) {
-    return '<div class="card"><h3>' + esc(group.title) + '</h3>'
-        + (group.blurb ? '<p class="hint" style="margin-bottom:12px">'
-            + esc(group.blurb) + '</p>' : '')
-        + '<div class="fields">' + group.fields.map(configField).join('') + '</div></div>';
+function placesCard2(places) {
+    const list = Array.isArray(places) ? places : [];
+    return card('Places', '', '<p class="hint">Home is where distances are measured from; hunts measure travel '
+        + 'times to the others. A place a hunt uses cannot be deleted.</p>'
+        + list.map(p => '<div class="place-row"><b class="grow">' + esc(p.label) + '</b><span class="muted">'
+            + num(p.lat, 4) + ', ' + num(p.lon, 4) + (p.country ? ' · ' + esc(p.country) : '') + '</span>'
+            + (p.used || p.label === 'Home' ? '' : '<button class="btn sm danger" onclick="deletePlace(' + p.id
+                + ')">Delete</button>') + '</div>').join('')
+        + '<div class="place-row"><input type="text" id="place-label" placeholder="Name, e.g. Office">'
+        + '<input type="text" class="grow" id="place-query" placeholder="Postcode or address">'
+        + '<button class="btn sm" onclick="addPlace()">Add</button></div>');
 }
 
-function priceLabel(m) {
-    // Providers quote per token; per million is the only scale anyone reasons
-    // about. Shown only when the provider actually reports pricing -- most
-    // OpenAI-compatible backends do not.
-    if (m.prompt == null && m.completion == null) return '';
-    const perM = v => v == null ? '?' : '$' + (v * 1e6).toFixed(2);
-    return '  ·  ' + perM(m.prompt) + ' in / ' + perM(m.completion) + ' out per 1M';
+async function addPlace() {
+    const label = document.getElementById('place-label').value, query = document.getElementById('place-query').value;
+    const res = await saving('/places', 'POST', { label, query }, 'Place added.');
+    if (!res.error) renderSettings();
 }
 
-function modelField(f) {
-    const id = 'cfg-' + f.key;
-    const options = modelList.models || [];
-    // The configured value always appears, even when the provider's list call
-    // failed -- otherwise saving would silently switch you to another model.
-    const known = options.some(m => m.id === f.value);
-    return '<div class="field"><label for="' + id + '">' + esc(f.label) + '</label>'
-        + '<select id="' + id + '" onchange="configChanged(\'' + f.key + '\', \'text\', this)">'
-        + '<option value=""' + (f.value ? '' : ' selected') + '>— inherit —</option>'
-        + (known ? '' : (f.value
-            ? '<option value="' + esc(f.value) + '" selected>' + esc(f.value)
-              + ' (not in the provider list)</option>' : ''))
-        + options.map(m => '<option value="' + esc(m.id) + '"'
-            + (m.id === f.value ? ' selected' : '') + '>'
-            + esc(m.id + priceLabel(m)) + '</option>').join('')
-        + '</select>'
-        + (f.hint ? '<div class="hint">' + esc(f.hint) + '</div>' : '')
-        + (modelList.from_provider ? '' :
-            '<div class="hint">Could not read the provider\'s model list — '
-            + 'check the API key and base URL.</div>')
-        + '</div>';
+async function deletePlace(id) {
+    const res = await saving('/places/' + id, 'DELETE', undefined, 'Place deleted.');
+    if (!res.error) renderSettings();
 }
 
-function configField(f) {
-    if (MODEL_KEYS.includes(f.key)) return modelField(f);
-    const id = 'cfg-' + f.key;
-    const restart = f.restart
-        ? ' <span class="pill warn">restart required</span>' : '';
-    const handler = 'configChanged(\'' + f.key + '\', \'' + f.type + '\', this)';
-    const input = f.type === 'bool'
-        ? '<button class="toggle' + (f.value ? ' on' : '') + '" id="' + id + '"'
-          + ' role="switch" aria-checked="' + !!f.value + '" aria-label="' + esc(f.label) + '"'
-          + ' onclick="toggleSwitch(this);' + handler + '"></button>'
-        : '<input id="' + id + '" type="' + (f.type === 'text' ? 'text' : 'number') + '"'
-          + (f.type === 'float' ? ' step="0.01"' : f.type === 'int' ? ' step="1"' : '')
-          + ' value="' + esc(f.value == null ? '' : String(f.value)) + '"'
-          // Both: input debounces while you type, change catches the spinner
-          // arrows and a paste that never fires input.
-          + ' oninput="' + handler + '" onchange="' + handler + '">';
+// ─── Alerts and sources ────────────────────────────────────
 
-    return '<div class="field"><label for="' + id + '">' + esc(f.label) + restart + '</label>'
-        + input + (f.hint ? '<div class="hint">' + esc(f.hint) + '</div>' : '') + '</div>';
+let alertInfo = { devices: [] };   // the last /notifications, for the buttons below
+
+// Your devices, and whether this one is among them (alerts.js does the push side).
+function alertsCard(n, sub) {
+    alertInfo = n.error ? { devices: [] } : n;
+    const devices = alertInfo.devices, here = sub && devices.find(d => d.endpoint === sub.endpoint);
+    const badge = devices.length ? '<span class="pill good">' + devices.length + ' device' + (devices.length > 1 ? 's' : '') + '</span>'
+        : '<span class="pill warn">Off</span>';
+    let device;
+    if (here) {
+        device = '<span class="grow">This device gets alerts.</span>'
+            + '<button class="btn sm" onclick="removeDevice(' + here.id + ')">Turn off here</button>';
+    } else if (!pushSupported) {
+        device = '<span class="hint grow">' + (onIos() && !installedApp()
+            ? 'On an iPhone, alerts only reach the Home Screen app: tap Share, then Add to Home Screen, '
+              + 'open DealCourier from there and turn them on in its Settings.'
+            : 'This browser cannot receive alerts.') + '</span>';
+    } else if (Notification.permission === 'denied') {
+        device = '<span class="hint grow">Notifications are blocked for this site. Allow them in the browser\'s '
+            + 'settings, then turn alerts on here.</span>';
+    } else {
+        device = '<span class="grow">This device gets no alerts.</span>'
+            + '<button class="btn sm primary" onclick="alertsOn()">Turn on here</button>';
+    }
+    const missed = alertInfo.passed_not_yet_notified;
+    const followed = itemsCache.filter(h => (alertInfo.hunts || []).includes(h.id));
+    return card('Alerts', badge, '<p class="hint">A hunt alerts you once you switch on <b>Alert me</b> in its '
+        + 'Settings; every pass of it is then pushed to your devices. To get fewer, raise that hunt\'s bar.'
+        + (!devices.length && missed ? ' ' + missed + ' passed with no device to tell.' : '') + '</p>'
+        + '<p class="hint">' + (followed.length ? 'Alerting you: ' + followed.map(h => '<a href="#/hunt/' + h.id
+            + '/settings">' + esc(h.name) + '</a>').join(', ') : 'No hunt alerts you yet.') + '</p>'
+        + '<div class="row">' + device + '</div>'
+        + devices.map(d => '<div class="place-row"><b class="grow">' + esc(d.label || 'A device')
+            + (here && here.id === d.id ? ' <span class="pill">this one</span>' : '') + '</b><span class="muted">added '
+            + esc(relativeTime(d.created_at)) + '</span><button class="btn sm danger" onclick="removeDevice(' + d.id
+            + ')">Remove</button></div>').join('')
+        + (devices.length ? '<div class="row"><button class="btn sm" onclick="sendTest()">Send test</button>'
+            + '<span id="notif-msg" class="muted"></span></div>' : ''));
 }
 
-function appearanceCard() {
-    const current = document.documentElement.dataset.theme || 'dark';
-    return '<div class="card"><h3>Appearance</h3>'
-        + '<div class="row" style="margin-top:8px">'
-        + [['dark', 'Ink'], ['light', 'Paper']].map(([value, label]) =>
-            '<button class="chip' + (current === value ? ' on' : '') + '"'
-            + ' onclick="setTheme(\'' + value + '\')">' + label + '</button>').join('')
-        + '</div></div>';
+async function alertsOn() {
+    settingsStatus('Turning alerts on…');
+    const res = await enableAlerts(alertInfo.public_key);
+    settingsStatus(res.error ? 'Failed: ' + res.error : 'Alerts are on for this device.', !!res.error);
+    if (!res.error) renderSettings();
 }
 
-// ─── Actions ───────────────────────────────────────────────
-
-async function setTheme(theme) {
-    document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem('dc-theme', theme); } catch (e) {}
-    await fetch(API + '/api/theme', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ theme }),
-    });
-    renderSettings();
-}
-
-async function toggleShop(platform, enabled) {
-    const current = await (await fetch(API + '/api/shops')).json();
-    current[platform] = enabled;
-    await fetch(API + '/api/shops', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(current),
-    });
+// This device: unsubscribed here too, or the browser would keep a
+// subscription nobody sends to.
+async function removeDevice(id) {
+    const sub = await alertSubscription(), d = alertInfo.devices.find(x => x.id === id);
+    const res = sub && d && d.endpoint === sub.endpoint ? await disableAlerts(id)
+        : await api('/notifications/devices/' + id, 'DELETE');
+    settingsStatus(res.error ? 'Failed: ' + res.error : 'Device removed.', !!res.error);
     renderSettings();
 }
 
 async function sendTest() {
     const msg = document.getElementById('notif-msg');
     msg.textContent = 'Sending…';
-    const data = await (await fetch(API + '/api/notifications/test',
-                                    { method: 'POST' })).json();
-    msg.textContent = (data.ok ? '✓ ' : '✕ ') + data.message;
-    msg.className = data.ok ? 'muted' : 'diag bad';
+    const r = await api('/notifications/test', 'POST');
+    msg.textContent = (r.ok ? '✓ ' : '✕ ') + (r.message || r.error);
 }
 
-// ─── Listing alert emails ──────────────────────────────────
-// Homegate, ImmoScout24 and Comparis block scraping, so their saved-search emails are read
-// from a mailbox instead. The app password is write-only like the webhook.
-
-function mailAlertsCard(m) {
+// Some portals block scraping, so their saved-search emails are read from a
+// mailbox instead. Read-only: nothing is deleted or marked read.
+function mailCard(m) {
     const badge = !m.configured ? '<span class="pill">Not set up</span>'
-        : m.last_error ? '<span class="pill bad">Error</span>'
-        : '<span class="pill good">Active</span>';
+        : m.last_error ? '<span class="pill bad">Error</span>' : '<span class="pill good">Active</span>';
     const r = m.last_result || {};
-    const last = m.last_poll_at
-        ? 'Last checked ' + esc(relativeTime(m.last_poll_at))
-          + (m.last_error ? ': ' + esc(m.last_error)
-             : ' · ' + (r.emails || 0) + ' email(s), ' + (r.new || 0) + ' new, '
-               + (r.price_updates || 0) + ' price update(s), ' + (r.skipped || 0) + ' outside every hunt')
-        : (m.configured ? 'Not checked yet.' : '');
-    return '<div class="card" style="margin-top:14px"><div class="row"><h3>Listing alert emails</h3>'
-        + '<span style="margin-left:auto"></span>' + badge + '</div>'
-        + '<p class="hint" style="margin-bottom:12px">Homegate, ImmoScout24 and Comparis block scraping, so DealCourier '
-        + 'reads their search-alert emails from a mailbox instead, every ' + m.poll_minutes + ' minutes. '
-        + 'Read-only: nothing is deleted or marked read. Turn the sources on per hunt.</p>'
-        + '<div class="fields">'
-        + '<div class="field"><label for="set-mail-user">Mailbox</label>'
-        + '<input type="text" id="set-mail-user" autocomplete="off" placeholder="flat.scrape@gmail.com"'
-        + ' value="' + esc(m.user || '') + '" onchange="mailAlertsSave({user: this.value}, \'Mailbox saved.\')"></div>'
+    const last = m.last_poll_at ? 'Last checked ' + esc(relativeTime(m.last_poll_at)) + (m.last_error ? ': '
+        + esc(m.last_error) : ' · ' + (r.emails || 0) + ' emails, ' + (r.new || 0) + ' new') : '';
+    return card('Listing alert emails', badge, '<p class="hint">Read every few minutes from this mailbox, for the '
+        + 'portals that block scraping. Turn their sources on per hunt.</p><div class="fields">'
+        + '<div class="field"><label for="set-mail-user">Mailbox</label><input type="text" id="set-mail-user"'
+        + ' autocomplete="off" value="' + esc(m.user || '') + '" onchange="saving(\'/mail-alerts\', \'PUT\','
+        + ' {user: this.value}, \'Mailbox saved.\')"></div>'
         + '<div class="field"><label for="set-mail-pw">App password</label>'
-        + '<input type="password" id="set-mail-pw" autocomplete="new-password" placeholder="'
-        + (m.configured ? '•••••••• (saved — type to replace)' : 'the 16-character Google app password') + '"'
-        + ' onchange="mailPasswordCommitted(this)">'
-        + '<div class="hint">Gmail: Google Account → Security → App passwords. Stored in config.yaml, '
-        + 'never shown again.</div></div>'
-        + '</div>'
-        + '<div class="row">'
-        + '<button class="btn sm" onclick="mailAlertsTest()">Test connection</button>'
-        + '<button class="btn sm" onclick="mailAlertsPoll()"' + (m.configured ? '' : ' disabled') + '>Check now</button>'
-        + '<span id="mail-msg" class="muted">' + last + '</span>'
-        + '</div></div>';
+        + secretInput('set-mail-pw', m.configured, 'the mail provider\'s app password', 'saveMailPassword(this)') + '</div></div>'
+        + '<div class="row"><button class="btn sm" onclick="mailAction(\'test\')">Test connection</button>'
+        + '<button class="btn sm" onclick="mailAction(\'poll\')"' + (m.configured ? '' : ' disabled') + '>Check now</button>'
+        + '<span id="mail-msg" class="muted">' + last + '</span></div>');
 }
 
-async function mailAlertsSave(body, label) {
-    settingsStatus('Saving…');
-    try {
-        const res = await (await fetch(API + '/api/mail-alerts', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-        })).json();
-        settingsStatus(res.error ? 'Failed: ' + res.error : label, !!res.error);
-        return res;
-    } catch (e) {
-        settingsStatus('Failed: ' + e.message, true);
-    }
+async function saveMailPassword(input) {
+    if (!input.value.trim()) return;
+    await saving('/mail-alerts', 'PUT', { password: input.value.trim() }, 'App password saved.');
+    forget(input);
 }
 
-// Saved on change, then cleared from the field, like the webhook.
-async function mailPasswordCommitted(input) {
-    const value = input.value.trim();
-    if (!value) return;
-    await mailAlertsSave({ password: value }, 'App password saved.');
-    input.value = '';
-    input.placeholder = '•••••••• (saved — type to replace)';
-}
-
-async function mailAlertsTest() {
+async function mailAction(action) {
     const msg = document.getElementById('mail-msg');
-    msg.textContent = 'Connecting…';
-    msg.className = 'muted';
-    try {
-        const r = await (await fetch(API + '/api/mail-alerts/test', { method: 'POST' })).json();
-        if (r.ok) {
-            const c = r.alert_emails_last_14_days || {};
-            msg.textContent = 'Connected. Alert emails in the last 14 days: Comparis '
-                + (c.comparis || 0) + ', Homegate ' + (c.homegate || 0) + ', ImmoScout24 ' + (c.immoscout24 || 0) + '.';
-            msg.className = 'm-tutti';
-        } else {
-            msg.textContent = 'Failed: ' + r.error;
-            msg.className = 'diag bad';
-        }
-    } catch (e) {
-        msg.textContent = 'Failed: ' + e.message;
-        msg.className = 'diag bad';
-    }
+    msg.textContent = action === 'test' ? 'Connecting…' : 'Checking the mailbox…';
+    const r = await api('/mail-alerts/' + action, 'POST');
+    msg.textContent = r.error ? 'Failed: ' + r.error : action === 'test'
+        ? 'Connected. Alert emails in 14 days: ' + Object.entries(r.alert_emails_last_14_days || {})
+            .map(([k, v]) => k + ' ' + v).join(', ')
+        : (r.emails || 0) + ' emails, ' + (r.new || 0) + ' new, ' + (r.price_updates || 0) + ' price updates.';
 }
 
-async function mailAlertsPoll() {
-    const msg = document.getElementById('mail-msg');
-    msg.textContent = 'Checking the mailbox…';
-    try {
-        const r = await (await fetch(API + '/api/mail-alerts/poll', { method: 'POST' })).json();
-        msg.textContent = (r.emails || 0) + ' email(s), ' + (r.listings || 0) + ' listing(s): '
-            + (r.new || 0) + ' new, ' + (r.price_updates || 0) + ' price update(s), '
-            + (r.skipped || 0) + ' outside every hunt.';
-    } catch (e) {
-        msg.textContent = 'Failed: ' + e.message;
+function shopsCard(shops) {
+    return card('Marketplaces', '', '<p class="hint">Switch a source off for everyone. A hunt narrows this further.</p>'
+        + Object.keys(shops).filter(k => k !== 'error').map(m => '<div class="row">'
+            + switchHtml(shops[m], m, 'toggleShop(\'' + m + '\', this)') + '<span class="m-' + m + '">' + m + '</span></div>').join(''));
+}
+
+async function toggleShop(platform, button) {
+    const current = await api('/shops');
+    current[platform] = setToggle(button, !current[platform]);
+    saving('/shops', 'PUT', current);
+}
+
+// ─── config.yaml ───────────────────────────────────────────
+
+function configCard(group) {
+    return card(esc(group.title), '', (group.blurb ? '<p class="hint">' + esc(group.blurb) + '</p>' : '')
+        + '<div class="fields">' + group.fields.map(configField).join('') + '</div>');
+}
+
+function configChanged(key, type, el) {
+    let v = el.value.trim();
+    if (type === 'bool') v = el.classList.contains('on');
+    else if (type === 'int' || type === 'float') {
+        if (v === '') return;   // mid-edit, not a value yet
+        v = type === 'int' ? parseInt(v, 10) : parseFloat(v);
+        if (Number.isNaN(v)) return;
+    } else if (type === 'secret') {
+        if (!v) return;
+        forget(el);
     }
+    later('cfg:' + key, type === 'int' || type === 'float' ? 600 : 0,
+          () => saving('/settings/config', 'PUT', { values: { [key]: v } }));
+}
+
+function configField(f) {
+    const id = 'cfg-' + f.key, handler = 'configChanged(\'' + f.key + '\', \'' + f.type + '\', this)';
+    let input;
+    if (MODEL_KEYS.includes(f.key)) {
+        // The configured value always appears, even when the provider's list
+        // failed: otherwise saving would silently switch to another model.
+        const options = modelList.models || [], known = options.some(m => m.id === f.value);
+        input = '<select id="' + id + '" onchange="' + handler + '"><option value="">' + (f.key === 'vision_model' ? '— off —' : '— inherit —') + '</option>'
+            + (!known && f.value ? '<option selected>' + esc(f.value) + '</option>' : '')
+            + options.map(m => '<option value="' + esc(m.id) + '"' + (m.id === f.value ? ' selected' : '') + '>'
+                + esc(m.id + (m.prompt != null ? '  ·  $' + (m.prompt * 1e6).toFixed(2) + ' / $'
+                              + (m.completion * 1e6).toFixed(2) + ' per 1M' : '')) + '</option>').join('') + '</select>';
+    } else if (f.type === 'bool') {
+        input = switchHtml(f.value, f.label, 'setToggle(this, !this.classList.contains(\'on\'));' + handler);
+    } else if (f.type === 'secret') {
+        input = secretInput(id, f.value, '', handler);
+    } else {
+        // Both events: input debounces while typing, change catches the spinner.
+        input = '<input id="' + id + '" type="' + (f.type === 'text' ? 'text' : 'number') + '"'
+            + (f.type === 'float' ? ' step="0.01"' : f.type === 'int' ? ' step="1"' : '')
+            + ' value="' + esc(f.value ?? '') + '" ' + (f.type === 'text' ? 'onchange' : 'oninput') + '="' + handler + '">';
+    }
+    return '<div class="field"><label for="' + id + '">' + esc(f.label)
+        + (f.restart ? ' <span class="pill warn">restart</span>' : '') + '</label>' + input
+        + (f.hint ? '<div class="hint">' + esc(f.hint) + '</div>' : '') + '</div>';
+}
+
+// ─── Appearance ────────────────────────────────────────────
+
+function appearanceCard() {
+    const current = document.documentElement.dataset.theme || 'dark';
+    return card('Appearance', '', '<div class="row">' + [['dark', 'Ink'], ['light', 'Paper']].map(([v, l]) =>
+        '<button class="chip' + (current === v ? ' on' : '') + '" onclick="setTheme(\'' + v + '\')">' + l + '</button>').join('')
+        + '</div>');
+}
+
+// config.yaml is the source of truth across browsers; localStorage only
+// paints the last-known theme before the first fetch (see index.html).
+async function setTheme(theme, persist = true) {
+    document.documentElement.dataset.theme = theme;
+    remember('dc-theme', theme);
+    if (!persist) return;
+    await api('/theme', 'PUT', { theme });
+    renderSettings();
 }

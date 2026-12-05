@@ -1,17 +1,20 @@
-"""AI generation: search terms and full search-item drafts.
+"""AI generation: search terms, and whole hunts drafted from a description.
 
-Split out of `evaluator.py`, which was doing two unrelated jobs. This module
-*creates configuration* from a prompt; `evaluator.py` *scores listings*
-against it. They share only the AI client.
+This module *creates configuration* from a prompt; the pipeline *judges
+listings* against it. They share only the AI client.
 """
 
 import logging
+import math
 
+from sqlalchemy import select
+
+from dealcourier import geo
 from dealcourier.ai.client import single_message
 from dealcourier.ai.prompts import get_prompt, render_prompt
 from dealcourier.config import get_config, resolve_prompt_model
 from dealcourier.db.engine import get_session
-from dealcourier.db.models import SearchItem
+from dealcourier.db.models import Place, SearchItem
 from dealcourier.timeutil import utc_now
 
 logger = logging.getLogger("dealcourier.ai.generation")
@@ -91,6 +94,11 @@ def generate_search_terms(search_item: SearchItem, merge: bool = True) -> list[s
         if item:
             item.cached_search_terms = terms
             item.terms_generated_at = utc_now()
+            # Which list each term came from, for get_term_stats.
+            kinds = dict((item.config or {}).get("term_kinds") or {})
+            kinds.update({t: "general" for t in _dedupe_terms(general)})
+            kinds.update({t: "specific" for t in _dedupe_terms(specific)})
+            item.config = {**(item.config or {}), "term_kinds": {t: kinds[t] for t in terms if t in kinds}}
             session.commit()
     except Exception as e:
         session.rollback()
@@ -123,139 +131,160 @@ def _dedupe_terms(terms: list) -> list[str]:
     return out
 
 
-KNOWN_PLATFORMS = ("tutti", "ricardo", "anibis")
-
-# A generated knowledge base is long-form markdown, so this call needs far more
-# room -- and far more wall time -- than a per-listing evaluation. It runs once
-# per search item, so the cost of the bigger budget is negligible.
-SEARCH_ITEM_MAX_TOKENS = 8192
-SEARCH_ITEM_TIMEOUT_SECONDS = 300
+# A drafted hunt writes a whole knowledge base, so this call needs far more
+# room -- and wall time -- than a per-listing one. It runs once per hunt.
+DRAFT_MAX_TOKENS = 8192
+DRAFT_TIMEOUT_SECONDS = 300
 
 
-def generate_search_item_draft(request: str) -> dict | None:
-    """Turn a free-text request into a draft search item configuration.
+def draft_hunt(request: str, user_id: int | None) -> dict | None:
+    """A free-text request -> the fields of a new hunt (`SearchItemCreate`),
+    on top of the preset the model picks. Places it names are found among the
+    user's own places, else geocoded. Nothing is stored; None when the AI
+    call fails."""
+    from dealcourier import users
+    from dealcourier.pipeline import presets
 
-    Returns a dict of SearchItem fields for the user to review in the UI --
-    nothing is persisted here. Returns None when the AI call fails.
-    """
-    prompt = get_prompt("search_item_generation")
+    prompt = get_prompt("hunt_drafting")
     if prompt is None:
-        logger.error("search_item_generation prompt not found")
+        logger.error("hunt_drafting prompt not found")
         return None
-
-    user_content = render_prompt(prompt.user_prompt_template, request=request)
-
+    home = users.home_place(user_id)
+    country = home.country if home else None
+    session = get_session()
+    try:
+        places = {p.label.lower(): p for p in session.scalars(select(Place).where(Place.user_id == user_id))}
+        session.expunge_all()
+    finally:
+        session.close()
+    user_content = render_prompt(
+        prompt.user_prompt_template, request=request, presets=presets.listing(),
+        sources={name: presets.sources(p["config"]["generators"]) for name, p in presets.PRESETS.items()},
+        country=country, places=[p.label for p in places.values()])
     cfg = get_config()
-    model = resolve_prompt_model("search_item_generation")
-    logger.info(f"Generating search item draft via model={model}: {request[:120]}")
-
+    model = resolve_prompt_model("hunt_drafting")
+    logger.info(f"Drafting a hunt via model={model}: {request[:120]}")
     result = single_message(
-        system=prompt.system_prompt,
-        user_content=user_content,
-        model=model,
-        max_tokens=max(cfg.ai_max_tokens, SEARCH_ITEM_MAX_TOKENS),
-        timeout=max(cfg.ai_request_timeout_seconds, SEARCH_ITEM_TIMEOUT_SECONDS),
-    )
-
-    if result is None:
-        logger.warning("Search item generation failed")
+        system=prompt.system_prompt, user_content=user_content, model=model,
+        max_tokens=max(cfg.ai_max_tokens, DRAFT_MAX_TOKENS),
+        timeout=max(cfg.ai_request_timeout_seconds, DRAFT_TIMEOUT_SECONDS))
+    if not isinstance(result, dict):
+        logger.warning("Hunt drafting failed")
         return None
-
-    draft = _normalize_search_item_draft(result, request)
-    logger.info(
-        f"Generated search item draft '{draft['name']}' with "
-        f"{len(draft['custom_filters'] or [])} filters and "
-        f"{len(draft['knowledge_base'] or '')} chars of knowledge base"
-    )
-    return draft
+    fields = hunt_fields(result, request, places, country)
+    logger.info(f"Drafted {fields['preset']} hunt '{fields['name']}' with {len(fields['markers'])} "
+                f"markers and {len(fields.get('knowledge_base') or '')} chars of knowledge base")
+    return fields
 
 
-def _clean_str(value) -> str | None:
-    """Return a stripped string, or None for empty/missing values."""
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    return stripped or None
+def _text(value) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
 
 
-def _opt_int(value) -> int | None:
-    """Parse an optional int. Returns None rather than a fallback."""
-    if value is None:
-        return None
+def _number(value) -> float | None:
     try:
-        return int(float(value))
-    except (ValueError, TypeError):
+        number = float(value)
+    except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
-def _opt_float(value) -> float | None:
-    if value is None:
+def _list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def hunt_fields(data: dict, request: str, places: dict, country: str | None) -> dict:
+    """Clamp a model's draft to what the create endpoint accepts, on top of
+    its preset: unknown sources, markers and places are dropped, never guessed."""
+    from dealcourier.pipeline import metrics, presets
+    from dealcourier.pipeline.config import _marker
+
+    name, p = presets.preset(data.get("preset"))
+    gens, steps = p["config"]["generators"], p["config"]["components"]
+    fields = {"preset": name, "name": _text(data.get("name")) or request.strip()[:60] or "New hunt"}
+    chosen = [s for s in _list(data.get("sources")) if s in presets.sources(gens)]
+    if chosen:
+        fields["platforms"] = list(dict.fromkeys(chosen))
+    for key, kind in (("min_price", int), ("max_price", int), ("min_profit", int),
+                      ("min_value_factor", float), ("max_distance_km", float)):
+        number = _number(data.get(key))
+        if number is not None:
+            fields[key] = kind(number)
+    for key in ("search_terms_specific_count", "search_terms_general_count"):
+        number = _number(data.get(key))
+        if number is not None:
+            fields[key] = max(1, min(int(number), 200))
+    for key in ("include_auctions", "include_free"):
+        if isinstance(data.get(key), bool):
+            fields[key] = data[key]
+    for key in ("search_terms_specific_prompt", "search_terms_general_prompt", "eval_hint", "knowledge_base"):
+        if _text(data.get(key)):
+            fields[key] = _text(data[key])
+
+    criteria = p["fields"].get("property_criteria")
+    if criteria is not None:
+        given = data.get("criteria") if isinstance(data.get("criteria"), dict) else {}
+        criteria = {**criteria, **{k: v for k, v in given.items() if k not in ("areas", "anchors")}}
+        if "areas" in gens:
+            criteria["areas"] = [a for a in (_area(x, country) for x in _list(data.get("areas"))) if a]
+        if "travel" in steps:
+            criteria["anchors"] = [a for a in (_anchor(x, places, country)
+                                               for x in _list(data.get("places"))) if a]
+        fields["property_criteria"] = criteria
+
+    drafted = []
+    for raw in _list(data.get("markers")):
+        if isinstance(raw, dict) and "photo_markers" not in steps:   # nothing would look
+            raw = {**raw, "sources": [s for s in _list(raw.get("sources")) if s != "photos"] or ["text"]}
+        if (m := _marker(raw)) is not None:
+            drafted.append(m)
+    names = {m["name"] for m in drafted}
+    fields["markers"] = [_marker(m) for m in p["config"]["markers"] if m["name"] not in names] + drafted
+    ratings = [{"name": r["name"], "question": str(r.get("question") or r["name"]),
+                "weight": _number(r.get("weight")) or 1.0}
+               for r in _list(data.get("ratings"))
+               if isinstance(r, dict) and str(r.get("name") or "").isidentifier() and r["name"] != "overall"]
+    if ratings:
+        fields["ratings"] = ratings
+    # Only computed ones: questions are markers, scores ratings.
+    drafted_metrics = metrics.validate([{k: v for k, v in raw.items() if k not in ("ask", "question", "weight")}
+                                        for raw in _list(data.get("metrics"))
+                                        if isinstance(raw, dict) and raw.get("formula")], strict=False)
+    if drafted_metrics:
+        fields["metrics"] = drafted_metrics
+    target = _number(data.get("target_per_day"))
+    if target and target > 0:
+        fields["decide"] = {"target_per_day": target}
+    return fields
+
+
+def _where(raw, country: str | None) -> tuple[str, dict] | None:
+    label = _text(raw.get("place") or raw.get("label")) if isinstance(raw, dict) else None
+    hit = geo.resolve(label, country) if label else None
+    if label and hit is None:
+        logger.info(f"Drafted place not found: {label}")
+    return (label, hit) if hit else None
+
+
+def _area(raw, country: str | None) -> dict | None:
+    found = _where(raw, country)
+    if found is None:
         return None
-    try:
-        return float(value)
-    except (ValueError, TypeError):
+    radius = _number(raw.get("radius_km"))
+    return {"label": found[0], "lat": found[1]["lat"], "lon": found[1]["lon"],
+            "radius_km": min(max(radius or 3.0, 0.5), 60.0)}
+
+
+def _anchor(raw, places: dict, country: str | None) -> dict | None:
+    """One of the user's places by its label, else a new one where the name
+    geocodes."""
+    if not isinstance(raw, dict):
         return None
-
-
-def _opt_bool(value, default: bool) -> bool:
-    """Parse a flag, falling back to `default` for anything unrecognised.
-
-    Never returns None: these map onto non-nullable columns, so a model that
-    answers "yes" instead of true must not blank the field.
-    """
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in ("true", "yes", "1"):
-            return True
-        if lowered in ("false", "no", "0"):
-            return False
-    return default
-
-
-def _normalize_search_item_draft(data: dict, request: str) -> dict:
-    """Coerce a raw AI response into the SearchItem field shape.
-
-    Models are inconsistent about types and occasionally invent platforms, so
-    every field is clamped to something the create/update endpoints accept.
-    """
-    platforms = [
-        p for p in data.get("platforms", []) or []
-        if isinstance(p, str) and p.lower() in KNOWN_PLATFORMS
-    ]
-    platforms = list(dict.fromkeys(p.lower() for p in platforms)) or ["tutti"]
-
-    filters = [
-        f.strip() for f in data.get("custom_filters", []) or []
-        if isinstance(f, str) and f.strip()
-    ]
-
-    specific_count = _opt_int(data.get("search_terms_specific_count")) or 50
-    general_count = _opt_int(data.get("search_terms_general_count")) or 50
-
-    return {
-        "name": _clean_str(data.get("name")) or request.strip()[:60] or "New Search Item",
-        "platforms": platforms,
-        "search_terms_specific_prompt": _clean_str(
-            data.get("search_terms_specific_prompt")
-        ),
-        "search_terms_general_prompt": _clean_str(
-            data.get("search_terms_general_prompt")
-        ),
-        "search_terms_specific_count": max(1, min(specific_count, 200)),
-        "search_terms_general_count": max(1, min(general_count, 200)),
-        "min_price": _opt_int(data.get("min_price")),
-        "max_price": _opt_int(data.get("max_price")),
-        "min_profit": _opt_int(data.get("min_profit")),
-        "min_value_factor": _opt_float(data.get("min_value_factor")),
-        # The prompt asks for these three and the model reasons about them --
-        # dropping them here meant a hunt for a 40kg air conditioner was
-        # generated with no distance limit at all.
-        "max_distance_km": _opt_float(data.get("max_distance_km")),
-        "include_auctions": _opt_bool(data.get("include_auctions"), True),
-        "include_free": _opt_bool(data.get("include_free"), False),
-        "eval_hint": _clean_str(data.get("eval_hint")),
-        "knowledge_base": _clean_str(data.get("knowledge_base")),
-        "custom_filters": filters or None,
-    }
+    limit = _number(raw.get("max_minutes"))
+    own = places.get(str(raw.get("place") or raw.get("label") or "").strip().lower())
+    if own is not None:
+        return {"label": own.label, "lat": own.lat, "lon": own.lon, "country": own.country,
+                "max_minutes": limit}
+    found = _where(raw, country)
+    return None if found is None else {"label": found[0], "lat": found[1]["lat"], "lon": found[1]["lon"],
+                                       "country": found[1].get("country"), "max_minutes": limit}

@@ -2,144 +2,36 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#131220">
     <title>DealCourier</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%235eead4'/%3E%3Cpath d='M12 4l7 3.5v6L12 17l-7-3.5v-6L12 4z' fill='none' stroke='%23131220' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M12 4v13M5 7.5l7 3.5 7-3.5' fill='none' stroke='%23131220' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+    <link rel="icon" href="/static/icon.svg?v=__STATIC_VERSION__">
+    <!-- Installable on a phone. Credentials: the manifest is behind sign-in too.
+         iOS ignores the manifest's icons; this one is also what its alerts show. -->
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+    <link rel="apple-touch-icon" href="/static/icon-180.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet">
-    <!-- Leaflet for the Homes map. Pinned with SRI; if cdnjs is unreachable the
-         map says so and the list view keeps working. -->
+    <!-- Leaflet for the maps. Pinned with SRI; if cdnjs is unreachable the
+         maps say so and the lists keep working. -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"
           integrity="sha512-h9FcoyWjHcOcmEVkxOfTLnmZFWIH0iZhZT1H2TbOq55xssQGEJHEaIm+PgoUaZbRvQTNTluNOEfb1ZRy6D3BOw=="
           crossorigin="anonymous" referrerpolicy="no-referrer">
     <link rel="stylesheet" href="/static/css/themes.css?v=__STATIC_VERSION__">
     <link rel="stylesheet" href="/static/css/app.css?v=__STATIC_VERSION__">
     <script>
-        // config.yaml is the source of truth for the theme, but fetching it is
-        // async - this applies the last-known value before first paint so the
-        // page doesn't flash the other palette on every load. The server value
-        // is reconciled once settings load.
+        // config.yaml holds the theme, but reading it is async: paint the
+        // last-known one first so the page does not flash the other palette.
         try {
-            document.documentElement.dataset.theme =
-                localStorage.getItem('dc-theme') || 'dark';
-        } catch (e) { /* localStorage blocked - fall back to the default */ }
+            document.documentElement.dataset.theme = JSON.parse(localStorage.getItem('dc-theme')) || 'dark';
+        } catch (e) { /* storage blocked or an old plain value: the default */ }
     </script>
 </head>
 <body>
 <div class="app" id="app">
-
-    <!-- ─── Left rail, persistent ─────────────────────────── -->
-    <aside class="rail">
-        <div class="rail-head"><div class="wordmark">DealCourier</div></div>
-
-        <nav class="rail-nav" id="rail-nav" aria-label="Screens">
-            <button class="nav-item on" data-screen="deals" onclick="go('deals')">
-                <span class="label">Deals</span>
-                <span class="nav-count live" id="nav-deals"></span>
-            </button>
-
-            <button class="nav-item" data-screen="homes" onclick="go('homes')">
-                <span class="label">Homes</span>
-                <span class="nav-count" id="nav-homes"></span>
-            </button>
-
-            <button class="nav-item" data-screen="hunts" onclick="go('hunts')">
-                <span class="label">Hunts</span>
-                <span class="nav-count" id="nav-hunts"></span>
-            </button>
-            <div class="nav-sub" id="rail-hunts"></div>
-
-            <button class="nav-item" data-screen="engine" onclick="go('engine')">
-                <span class="label">Engine</span>
-                <span class="nav-count" id="nav-engine"></span>
-            </button>
-
-            <button class="nav-item" data-screen="settings" onclick="go('settings')">
-                <span class="label">Settings</span>
-            </button>
-        </nav>
-
-        <div class="rail-scrape" id="rail-scrape" hidden></div>
-    </aside>
-
-    <!-- ─── 1 · Deals ─────────────────────────────────────── -->
-    <section class="screen on" id="screen-deals">
-        <div class="queue">
-            <div class="queue-head">
-                <div class="queue-title">
-                    <h1 class="screen-title">Deals</h1>
-                    <span class="count" id="deal-count"></span>
-                </div>
-                <div class="queue-tools">
-                    <input type="search" class="round" id="deal-search"
-                           placeholder="Search titles and descriptions"
-                           aria-label="Search deals">
-                    <button class="btn sm" id="filter-btn" onclick="toggleFilters()"
-                            aria-expanded="false">Filters <span id="filter-count"></span></button>
-                </div>
-            </div>
-            <div id="deal-filters" hidden></div>
-            <div class="section-rule">
-                <span class="eyebrow" id="queue-eyebrow">Newest first</span>
-                <span class="line"></span>
-            </div>
-            <div class="queue-list" id="deal-list"></div>
-        </div>
-        <div class="detail" id="deal-detail"></div>
-    </section>
-
-    <!-- ─── 1b · Homes ────────────────────────────────────── -->
-    <section class="screen" id="screen-homes">
-        <div class="queue">
-            <div class="queue-head">
-                <div class="queue-title">
-                    <h1 class="screen-title">Homes</h1>
-                    <span class="count" id="home-count"></span>
-                    <div class="seg" role="tablist" aria-label="View">
-                        <button class="chip" id="home-view-list" onclick="setHomeView('list')">List</button>
-                        <button class="chip" id="home-view-map" onclick="setHomeView('map')">Map</button>
-                    </div>
-                </div>
-                <div class="queue-tools">
-                    <input type="search" class="round" id="home-search"
-                           placeholder="Search title, text, place, postcode"
-                           aria-label="Search homes">
-                    <button class="btn sm" id="home-filter-btn" onclick="toggleHomeFilters()"
-                            aria-expanded="false">Filters <span id="home-filter-count"></span></button>
-                </div>
-            </div>
-            <div id="home-filters" hidden></div>
-            <div class="queue-list" id="home-list"></div>
-            <div class="home-map-wrap" id="home-map-wrap" hidden><div id="home-map"></div></div>
-        </div>
-        <div class="detail" id="home-detail"></div>
-    </section>
-
-    <!-- ─── 2 · Hunts ─────────────────────────────────────── -->
-    <section class="screen" id="screen-hunts">
-        <div style="flex:1;min-width:0;display:flex;flex-direction:column" id="hunts-root"></div>
-    </section>
-
-    <!-- ─── 3 · Engine ────────────────────────────────────── -->
-    <section class="screen" id="screen-engine">
-        <div class="engine-main" id="engine-main"></div>
-        <div class="logcol">
-            <div class="logcol-head">
-                <span class="eyebrow">Live log</span>
-                <span style="margin-left:auto"></span>
-                <button class="chip on" data-level="" onclick="setLogLevel(this,'')">all</button>
-                <button class="chip" data-level="WARNING" onclick="setLogLevel(this,'WARNING')">warn</button>
-                <button class="chip" data-level="ERROR" onclick="setLogLevel(this,'ERROR')">error</button>
-            </div>
-            <div class="loglist" id="loglist"></div>
-        </div>
-    </section>
-
-    <!-- ─── 4 · Settings ──────────────────────────────────── -->
-    <section class="screen" id="screen-settings">
-        <div class="scroller"><div class="settings-col" id="settings-root"></div></div>
-    </section>
+    <nav class="rail" id="rail" aria-label="Screens"></nav>
+    <main class="main" id="main"></main>
 </div>
 
 <div class="backdrop" id="backdrop" hidden onclick="if(event.target===this)closeModal()">
@@ -149,17 +41,17 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"
         integrity="sha512-puJW3E/qXDqYp9IfhAI54BJEaWIfloJ7JWs7OeD5i6ruC9JZL1gERT1wjtwXFlh7CjE7ZJ+/vcRZRkIYIb6p4g=="
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="/static/js/core.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/utils.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/start.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/workspace.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/map.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/charts.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/rail.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/deals.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/homes.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/homemap.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/hunts.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/homehunt.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/engine.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/analytics.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/pipeline.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/huntsettings.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/activity.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/alerts.js?v=__STATIC_VERSION__"></script>
 <script src="/static/js/settings.js?v=__STATIC_VERSION__"></script>
-<script src="/static/js/main.js?v=__STATIC_VERSION__"></script>
+<script src="/static/js/app.js?v=__STATIC_VERSION__"></script>
 </body>
 </html>

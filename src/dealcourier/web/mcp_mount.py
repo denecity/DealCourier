@@ -1,40 +1,35 @@
-"""Mount the MCP hunt tools inside the dashboard app, behind a secret path.
+"""Mount the MCP hunt tools inside the dashboard app, one URL per user.
 
 Why in this app rather than a server of its own: the dashboard is already
 published (a Cloudflare tunnel points the public hostname at 127.0.0.1:8000),
 so riding that gives Claude a remote connector with no second tunnel, no second
 port and no extra process to keep alive.
 
-The secret path segment is the whole authentication story. Nothing else in this
-app authenticates anything, so treat `mcp_secret` as a password: it is in
-SECRET_KEYS, it never leaves via the settings API, and when it is unset the
-endpoint is not mounted at all rather than mounted openly.
-
-The final URL is ``https://<host>/mcp/<mcp_secret>`` -- the sub-app serves at
-its own root so the secret is the last segment, which is the string pasted into
-the connector dialog.
+The URL is ``https://<host>/mcp/<token>``, and the token is the whole
+authentication story: Claude's connector dialog takes a URL and nothing else.
+Each user has their own (issued from the user badge in the dashboard), only
+its hash is stored, and it decides whose hunts the tools see. An unknown token
+gets a 404, the same as a path that does not exist.
 """
 
 import contextlib
 import logging
-import secrets
 
 from fastapi import FastAPI
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.responses import PlainTextResponse
 
 from dealcourier.config import get_config
-from dealcourier.mcp_server import mcp
+from dealcourier.mcp_server import USER_SCOPE_KEY, mcp
+from dealcourier.users import user_id_for_mcp_token
 
 logger = logging.getLogger("dealcourier.web.mcp")
 
-# Set by mount(), read by lifespan(). The session manager may only be started
-# once streamable_http_app() has built it, and only if we actually mounted.
+# The sub-app's one route. Every token is rewritten onto it once the token has
+# been checked, so the SDK never sees, logs or echoes a credential.
+ENDPOINT = "/endpoint"
+
 _mounted = False
-
-
-def new_secret() -> str:
-    """A fresh URL-safe path secret. 32 bytes: it is guessing that must fail."""
-    return secrets.token_urlsafe(32)
 
 
 def _allowed_hosts(cfg) -> list[str]:
@@ -54,47 +49,39 @@ def _allowed_hosts(cfg) -> list[str]:
     return hosts
 
 
-def mount(app: FastAPI) -> str | None:
-    """Mount the MCP endpoint if a secret is configured. Returns its path.
+class _TokenGate:
+    """ASGI wrapper: `/<token>` → the user it belongs to, or 404."""
 
-    Returns None when `mcp_secret` is empty, which is the default: an endpoint
-    that can rewrite hunts should not appear on a public hostname because
-    someone enabled a tunnel for the dashboard.
-    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        root = scope.get("root_path", "")
+        rest = scope["path"][len(root):] if scope["path"].startswith(root) else scope["path"]
+        token = rest.strip("/")
+        user_id = user_id_for_mcp_token(token) if "/" not in token else None
+        if user_id is None:
+            return await PlainTextResponse("Not Found", 404)(scope, receive, send)
+        scope = {**scope, "path": root + ENDPOINT, "raw_path": (root + ENDPOINT).encode(),
+                 USER_SCOPE_KEY: user_id}
+        await self.app(scope, receive, send)
+
+
+def mount(app: FastAPI) -> None:
+    """Mount the endpoint. Always: without a valid token it answers nothing."""
     global _mounted
-
-    cfg = get_config()
-    secret = (cfg.mcp_secret or "").strip()
-    if not secret:
-        return None
-
-    if "/" in secret or len(secret) < 16:
-        # Cheap guard against a hand-typed "secret" that is neither secret nor
-        # a valid single path segment.
-        logger.error(
-            "mcp_secret must be a single path segment of at least 16 characters; "
-            "MCP endpoint not mounted"
-        )
-        return None
-
-    path = f"/mcp/{secret}"
-    # The secret is the sub-app's own route rather than part of the mount path,
-    # so /mcp/<secret> matches exactly. Mounting at the full path instead makes
-    # Starlette 307 to a trailing-slash variant, and a connector that does not
-    # replay a POST across the redirect would simply fail to connect.
     sub_app = mcp.streamable_http_app(
-        streamable_http_path=f"/{secret}",
+        streamable_http_path=ENDPOINT,
         transport_security=TransportSecuritySettings(
-            allowed_hosts=_allowed_hosts(cfg),
+            allowed_hosts=_allowed_hosts(get_config()),
             allowed_origins=["*"],
         ),
     )
-    app.mount("/mcp", sub_app)
+    app.mount("/mcp", _TokenGate(sub_app))
     _mounted = True
-    # The secret itself is never logged: this file is rendered verbatim in the
-    # dashboard's Logs tab, which is reachable by anyone who can reach the app.
-    logger.info("MCP endpoint mounted at /mcp/<mcp_secret>")
-    return path
+    logger.info("MCP endpoint mounted at /mcp/<user token>")
 
 
 @contextlib.asynccontextmanager

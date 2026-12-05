@@ -9,7 +9,7 @@ from dealcourier.config import load_config
 from dealcourier.db.engine import init_db
 from dealcourier.logging_setup import setup_logging
 from dealcourier.ai.prompts import seed_default_prompts
-from dealcourier.scheduler import eval_queue
+from dealcourier import pipeline
 from dealcourier.scheduler.runner import start_scheduler, stop_scheduler
 
 
@@ -28,9 +28,9 @@ def main():
     # Seed default prompts
     seed_default_prompts()
 
-    # Evaluation workers must be running before the scheduler, which hands
-    # listings to them as soon as a scrape starts producing.
-    eval_queue.start(cfg.eval_workers)
+    # Pipeline workers must be running before the scheduler, which hands
+    # listings to them as soon as a connector starts producing.
+    pipeline.start(cfg.eval_workers)
 
     # Start the scheduler (logs the actual interval and its source)
     start_scheduler()
@@ -51,7 +51,7 @@ def main():
         logger.info("Shutting down...")
     finally:
         stop_scheduler()
-        eval_queue.stop()
+        pipeline.stop()
         logger.info("DealCourier stopped")
 
 

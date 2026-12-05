@@ -1,16 +1,16 @@
 """The location report: what living at this point is like.
 
-Assembled from the services in `geo.py`. Each field is independent, so one
-service being down leaves a gap rather than an empty report, and the gaps are
-listed so the evaluator (and you) can tell "quiet street" from "unknown".
+Assembled through the geo layer, so the fields depend on what the point's
+country provider can answer (noise and transit class only exist where some
+provider fills them). Each field is independent, so one service being down
+leaves a gap rather than an empty report, and the gaps are listed so the
+evaluator (and you) can tell "quiet street" from "unknown".
 """
 
 import logging
 
-from dealcourier.config import get_config
-from dealcourier.distance import get_origin, haversine_km
-from dealcourier.realestate import geo
-from dealcourier.realestate.criteria import Criteria
+from dealcourier import geo
+from dealcourier.pipeline.registry import REPORT_WRITERS
 
 logger = logging.getLogger("dealcourier.realestate.location")
 
@@ -19,64 +19,38 @@ logger = logging.getLogger("dealcourier.realestate.location")
 # 50 night dB(A); above those the BAFU raster is already flagging a problem.
 WHO_ROAD_DB = 53
 SWISS_LIMIT_DAY_DB = 60
+REPORT_KEYS = REPORT_WRITERS["location_report"]
 
 
-def build_report(lat: float, lon: float, precision: str | None, criteria: Criteria) -> dict:
-    cfg = get_config()
+def build_report(lat: float, lon: float, precision: str | None,
+                 home: tuple[float, float] | None = None, country: str | None = None) -> dict:
     report: dict = {"precision": precision}
-    missing: list[str] = []
+    if home:
+        report["distance_home_km"] = round(geo.haversine_km(home[0], home[1], lat, lon), 1)
+    report.update(geo.context(lat, lon, precision, country))
+    unregistered = set(report) - REPORT_KEYS
+    if unregistered:   # pipeline/registry declares every key formulas may read
+        logger.warning(f"Location report wrote unregistered key(s): {', '.join(sorted(unregistered))}")
+    return report
 
-    home = get_origin()
-    report["distance_home_km"] = round(haversine_km(home[0], home[1], lat, lon), 1)
 
-    # Point lookups only mean something at a known address. A postcode
-    # centroid sits in an arbitrary street; its noise level would be fiction.
-    pointwise = precision in ("exact", "address")
-
-    oev = geo.oev_class(lat, lon)
-    report["oev_class"] = oev.get("class")
-    report["oev_checked"] = oev.get("checked", False) and pointwise
-    if not oev.get("checked"):
-        missing.append("transit class")
-
-    if pointwise:
-        road = geo.noise_db(lat, lon, "ch.bafu.laerm-strassenlaerm_tag")
-        night = geo.noise_db(lat, lon, "ch.bafu.laerm-strassenlaerm_nacht")
-        rail = geo.noise_db(lat, lon, "ch.bafu.laerm-bahnlaerm_tag")
-        report.update(road_noise_db=road, road_noise_night_db=night, rail_noise_db=rail)
-        building = geo.building(lat, lon)
-        if building:
-            report["building"] = building
-        else:
-            missing.append("building register")
-    else:
-        missing.append("noise and building (location only known to the postcode)")
-
-    stops = geo.nearest_stops(lat, lon, 3)
-    if stops is not None:
-        report["nearest_stops"] = stops
-    else:
-        missing.append("nearest stops")
-
-    commutes = []
-    for anchor in criteria.anchors:
+def commutes(lat: float, lon: float, anchors, country: str | None = None) -> list[dict]:
+    """Transit trips to the hunt's places (pipeline/config.Anchor)."""
+    trips = []
+    for anchor in anchors:
         try:
-            commutes.append(geo.commute(lat, lon, anchor))
+            trip = geo.travel((lat, lon), (anchor.lat, anchor.lon), "transit", country)
         except Exception as e:  # one anchor failing must not sink the rest
             logger.warning(f"Commute to {anchor.label} failed: {e}")
-    for c in commutes:
-        if c.get("max_minutes") is not None and c.get("minutes") is not None:
+            continue
+        c = {"label": anchor.label, "max_minutes": anchor.max_minutes,
+             "anchor": [anchor.lat, anchor.lon], **trip}
+        if getattr(anchor, "place_id", None) is not None:   # what travel_minutes(id) matches on
+            c["place_id"] = anchor.place_id
+        if c["max_minutes"] is not None and c.get("minutes") is not None:
             c["ok"] = c["minutes"] <= c["max_minutes"]
-    report["commutes"] = commutes
-
-    amen = geo.amenities(lat, lon, cfg.overpass_url)
-    if amen is not None:
-        report["amenities"] = amen
-    else:
-        missing.append("amenities (OpenStreetMap unavailable)")
-
-    report["missing"] = missing
-    return report
+        trips.append(c)
+    return trips
 
 
 def report_text(report: dict | None) -> str:
@@ -87,14 +61,15 @@ def report_text(report: dict | None) -> str:
     precision = report.get("precision") or "unknown"
     lines.append(f"Location precision: {precision}")
     if report.get("oev_class") or report.get("oev_checked"):
-        lines.append(f"Public transport quality class (ÖV-Güteklasse, A best .. D): "
-                     f"{report.get('oev_class') or 'none (poorly served)'}")
+        lines.append(f"Public transport quality class (ÖV-Güteklasse; A/B excellent, D or none "
+                     f"means car-dependent): {report.get('oev_class') or 'none (poorly served)'}")
     if report.get("road_noise_db") is not None:
         lines.append(
             f"Road noise: {report['road_noise_db']:.0f} dB(A) day"
             + (f", {report['road_noise_night_db']:.0f} night"
                if report.get("road_noise_night_db") is not None else "")
-            + f" (WHO guideline {WHO_ROAD_DB}, Swiss residential limit {SWISS_LIMIT_DAY_DB} day)")
+            + f" (WHO guideline {WHO_ROAD_DB}, Swiss residential limit {SWISS_LIMIT_DAY_DB} day; "
+              f"above {SWISS_LIMIT_DAY_DB} by day is a real drawback, above {SWISS_LIMIT_DAY_DB + 5} serious)")
     elif report.get("precision") in ("exact", "address"):
         lines.append("Road noise: below the model's floor (quiet)")
     if report.get("rail_noise_db") is not None:

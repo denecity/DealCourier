@@ -1,7 +1,7 @@
 """Local market comparables from what has already been scraped.
 
 The fair-price estimate is anchored here rather than in the model's memory of
-Swiss rents, which is neither local nor current. Comparables are stored
+rents, which is neither local nor current. Comparables are stored
 listings of the same offer type and category near the same point, priced per
 square metre, so a 45 m² flat and a 90 m² flat compare fairly.
 
@@ -12,10 +12,10 @@ comps and say so, and the evaluator caps its confidence accordingly.
 from datetime import timedelta
 from statistics import median, quantiles
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 
 from dealcourier.db.models import Listing
-from dealcourier.distance import haversine_km
+from dealcourier.geo import haversine_km
 from dealcourier.timeutil import utc_now
 
 RADII_KM = (1.5, 3.0, 6.0)
@@ -24,20 +24,20 @@ LOOKBACK_DAYS = 180
 MIN_AREA_M2 = 15
 
 
-def plausible_per_m2(per_m2: float, offer: str) -> bool:
-    """Swiss rents run roughly 12-60 CHF/m² a month and purchases 4,000-25,000
-    CHF/m²; the bounds sit wide around that, cutting only data-entry errors and
-    mislabelled parking that would otherwise drag a median."""
-    return 8 <= per_m2 <= 150 if offer == "rent" else 1500 <= per_m2 <= 60000
+def plausible(per_m2: list[float]) -> tuple[float, float]:
+    """Bounds that cut data-entry errors and mislabelled parking, which would
+    drag a median. In any market and currency, a real home is priced per m²
+    within a factor of four of the typical one."""
+    middle = median(per_m2)
+    return middle / 4, middle * 4
 
 
-def comparables(session, listing: Listing) -> dict:
-    details = listing.property_details or {}
-    offer = details.get("offer_type")
-    category = details.get("category")
+def comparables(session, listing) -> dict:
+    """`listing` is a hunt item (db/hunts.Item); comparables are shared listings."""
+    offer, category = listing.offer_type, listing.category
     out: dict = {"n": 0}
-    if listing.latitude is None or not offer:
-        out["note"] = "no coordinates" if listing.latitude is None else "unknown offer type"
+    if listing.lat is None or not offer:
+        out["note"] = "no coordinates" if listing.lat is None else "unknown offer type"
         return out
 
     # A bounding box on the indexed lat/lon columns first, the exact circle in
@@ -45,32 +45,36 @@ def comparables(session, listing: Listing) -> dict:
     widest = RADII_KM[-1]
     dlat = widest / 111.0
     dlon = widest / 75.0  # cos(47°) * 111, conservative for all of Switzerland
+    def attr(key):
+        return func.json_extract(Listing.attributes, f"$.{key}")
+
     rows = session.execute(
-        select(Listing.id, Listing.latitude, Listing.longitude, Listing.price,
-               Listing.living_area_m2, Listing.rooms, Listing.property_details)
+        select(Listing.lat, Listing.lon, Listing.price, attr("living_area_m2").label("area"),
+               attr("rooms").label("rooms"), attr("offer_type").label("offer"),
+               attr("category").label("category"))
         .where(and_(
             Listing.id != listing.id,
-            Listing.duplicate_of_id.is_(None),
-            Listing.latitude.between(listing.latitude - dlat, listing.latitude + dlat),
-            Listing.longitude.between(listing.longitude - dlon, listing.longitude + dlon),
+            # One vote per flat, however many sources list it.
+            (Listing.entity_id.is_(None)) | (Listing.entity_id == Listing.id),
+            Listing.lat.between(listing.lat - dlat, listing.lat + dlat),
+            Listing.lon.between(listing.lon - dlon, listing.lon + dlon),
             # Below this it is a parking space, a storage room or a typo.
-            Listing.living_area_m2 >= MIN_AREA_M2,
+            attr("living_area_m2") >= MIN_AREA_M2,
             Listing.price > 0,
-            Listing.scraped_at >= utc_now() - timedelta(days=LOOKBACK_DAYS),
+            Listing.currency == listing.currency,
+            Listing.first_seen >= utc_now() - timedelta(days=LOOKBACK_DAYS),
         ))
     ).all()
 
     candidates = []
     for row in rows:
-        d = row.property_details or {}
-        if d.get("offer_type") != offer or d.get("category") != category:
+        if row.offer != offer or row.category != category:
             continue
-        per_m2 = row.price / row.living_area_m2
-        # Parking spots and data-entry errors (a 4 m² "flat") wreck a median.
-        if not plausible_per_m2(per_m2, offer):
-            continue
-        distance = haversine_km(listing.latitude, listing.longitude, row.latitude, row.longitude)
-        candidates.append((distance, per_m2, row.rooms))
+        distance = haversine_km(listing.lat, listing.lon, row.lat, row.lon)
+        candidates.append((distance, row.price / row.area, row.rooms))
+    if candidates:
+        low, high = plausible([c[1] for c in candidates])
+        candidates = [c for c in candidates if low <= c[1] <= high]
 
     for radius in RADII_KM:
         within = [c for c in candidates if c[0] <= radius]
@@ -100,11 +104,12 @@ def comparables(session, listing: Listing) -> dict:
         # Share of comps cheaper per m² than this one: 0.2 means cheaper than
         # 80% of the neighbourhood.
         out["percentile"] = round(sum(1 for v in values if v < own) / len(values), 2)
-    out["unit"] = "CHF/m² per month" if offer == "rent" else "CHF/m²"
+    out["unit"] = f"{listing.currency}/m²" + (" per month" if offer == "rent" else "")
     return out
 
 
-def market_text(market: dict | None, listing: Listing) -> str:
+def market_text(market: dict | None, listing, asking: bool = True) -> str:
+    """`asking=False` for the judge, which values a listing without its price."""
     if not market or not market.get("n"):
         return f"Market comparables: none yet ({(market or {}).get('note', 'no data')})."
     lines = [
@@ -113,10 +118,12 @@ def market_text(market: dict | None, listing: Listing) -> str:
         + (f", interquartile range {market['iqr_per_m2'][0]}–{market['iqr_per_m2'][1]}"
            if market.get("iqr_per_m2") else ""),
     ]
-    if market.get("expected_price"):
+    if market.get("expected_price") and not asking:
+        lines.append(f"At the median, this size would cost {market['expected_price']} {listing.currency}")
+    elif market.get("expected_price"):
         lines.append(
-            f"At the median, this size would cost {market['expected_price']} CHF; "
-            f"it asks {listing.price} CHF ({market['own_per_m2']} per m²), "
+            f"At the median, this size would cost {market['expected_price']} {listing.currency}; "
+            f"it asks {listing.price} {listing.currency} ({market['own_per_m2']} per m²), "
             f"cheaper per m² than {round((1 - market['percentile']) * 100)}% of comparables")
     if market["n"] < 3:
         lines.append("Very few comparables: treat the median as weak evidence.")

@@ -38,6 +38,7 @@
     --ink-rgb: 244, 240, 248;
     --on-ink: #131220;    /* text ON a filled accent button */
     --on-photo: #ffffff;  /* text on the dark scrim over a photo; same in both themes */
+    --photo-bg: #000000;  /* letterbox bars around a photo; same in both themes */
 
     /* accents -- semantics below */
     --mint: #5eead4;   --mint-rgb: 94, 234, 212;
@@ -51,6 +52,10 @@
     --leaf: #a3e635;   --leaf-rgb: 163, 230, 53;
     --berry: #f0abfc;  --berry-rgb: 240, 171, 252;
     --amber: #fcd34d;  --amber-rgb: 252, 211, 77;
+    --cobalt: #93b4ff; --cobalt-rgb: 147, 180, 255;
+    --sand: #d9b98c;   --sand-rgb: 217, 185, 140;
+    --emerald: #6ee7b7; --emerald-rgb: 110, 231, 183;
+    --salmon: #fda4af;  --salmon-rgb: 253, 164, 175;
 }
 
 [data-theme="light"] {
@@ -62,6 +67,7 @@
     --body: #383226; --prose: #2e281f; --ink: #201c14; --ink-rgb: 32, 28, 20;
     --on-ink: #fbf9f2;
     --on-photo: #ffffff;
+    --photo-bg: #000000;
     --mint: #0d6f60;  --mint-rgb: 13, 111, 96;
     --peri: #3f4faa;  --peri-rgb: 63, 79, 170;
     --lilac: #8a3391; --lilac-rgb: 138, 51, 145;
@@ -72,6 +78,10 @@
     --leaf: #4d7c0f;  --leaf-rgb: 77, 124, 15;
     --berry: #9d2fa8; --berry-rgb: 157, 47, 168;
     --amber: #8a6400; --amber-rgb: 138, 100, 0;
+    --cobalt: #1f4fc4; --cobalt-rgb: 31, 79, 196;
+    --sand: #7a5a2e;  --sand-rgb: 122, 90, 46;
+    --emerald: #047857; --emerald-rgb: 4, 120, 87;
+    --salmon: #be123c;  --salmon-rgb: 190, 18, 60;
 }
 
 /* ─── Accent semantics ─────────────────────────────────────────────────────
@@ -85,7 +95,8 @@
  *
  * Marketplace identity colours are load-bearing and used wherever a
  * marketplace appears. A fourth marketplace needs its own hue: the
- * real-estate sources took --sky, --coral, --leaf, --berry and --amber, which mean nothing else.
+ * real-estate sources took --sky, --coral, --leaf, --berry and --amber, eBay --cobalt and
+ * Kleinanzeigen --sand, which mean nothing else.
  */
 .m-tutti   { color: var(--mint); }
 .m-ricardo { color: var(--peri); }
@@ -95,6 +106,10 @@
 .m-comparis { color: var(--leaf); }
 .m-homegate { color: var(--berry); }
 .m-immoscout24 { color: var(--amber); }
+.m-ebay { color: var(--cobalt); }
+.m-kleinanzeigen { color: var(--sand); }
+.m-immostreet { color: var(--emerald); }
+.m-immobilier { color: var(--salmon); }
 
 .pill.m-tutti   { border-color: var(--mint);  background: rgba(var(--mint-rgb), .13); }
 .pill.m-ricardo { border-color: var(--peri);  background: rgba(var(--peri-rgb), .13); }
@@ -104,6 +119,10 @@
 .pill.m-comparis { border-color: var(--leaf);  background: rgba(var(--leaf-rgb), .13); }
 .pill.m-homegate { border-color: var(--berry); background: rgba(var(--berry-rgb), .13); }
 .pill.m-immoscout24 { border-color: var(--amber); background: rgba(var(--amber-rgb), .13); }
+.pill.m-ebay { border-color: var(--cobalt); background: rgba(var(--cobalt-rgb), .13); }
+.pill.m-kleinanzeigen { border-color: var(--sand); background: rgba(var(--sand-rgb), .13); }
+.pill.m-immostreet { border-color: var(--emerald); background: rgba(var(--emerald-rgb), .13); }
+.pill.m-immobilier { border-color: var(--salmon); background: rgba(var(--salmon-rgb), .13); }
 
 /* The page surround follows the theme too, or a short screen shows the browser
    default below the app. */

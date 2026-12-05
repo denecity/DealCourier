@@ -64,7 +64,7 @@ def test_remote_requests_are_refused_when_sign_in_is_unconfigured(client):
     assert client.get("/api/hunts", headers=REMOTE).status_code == 503
 
 
-def test_credentials_without_an_allowlist_are_not_configured(db):
+def test_credentials_without_an_allowlist_are_not_configured(db, allowlist_only):
     set_config_value("google_client_id", "cid")
     set_config_value("google_client_secret", "secret")
     assert auth.is_configured() is False, "an empty allowlist means nobody, not everybody"
@@ -176,7 +176,7 @@ def test_allowlist_is_normalised(db):
     assert auth.allowed_emails() == {"denecity.y@gmail.com", "other@example.com"}
 
 
-def test_a_session_for_a_removed_address_stops_working(db):
+def test_a_session_for_a_removed_address_stops_working(db, allowlist_only):
     """Checked per request, so dropping someone from the allowlist signs them
     out now rather than whenever their cookie happens to expire."""
     set_config_value("allowed_emails", "denecity.y@gmail.com")
@@ -188,6 +188,27 @@ def test_a_session_for_a_removed_address_stops_working(db):
 
     set_config_value("allowed_emails", "someone.else@example.com")
     assert auth.current_user(_Req()) is None
+
+
+def test_open_sign_in_lets_any_verified_google_account_in(db):
+    """Sign-in is open: whoever Google vouches for gets in, with full access,
+    and becomes a user on first visit; credentials alone configure it."""
+    from dealcourier import users
+
+    set_config_value("google_client_id", "cid")
+    set_config_value("google_client_secret", "secret")
+    set_config_value("allowed_emails", "denecity.y@gmail.com")
+    assert auth.is_configured()
+
+    class _Req:
+        session = {"email": "a.friend@gmail.com"}
+
+    assert auth.current_user(_Req()) == "a.friend@gmail.com"
+    friend = auth._resolve_user("a.friend@gmail.com")
+    assert friend is not None and users.is_admin(friend)
+    assert auth._resolve_user("a.friend@gmail.com") == friend          # made once
+    token = users.issue_mcp_token(friend)
+    assert users.user_id_for_mcp_token(token) == friend
 
 
 # ─── ID token ─────────────────────────────────────────────────────────
@@ -224,9 +245,18 @@ def test_traversal_cannot_smuggle_a_protected_path_through_an_exempt_prefix(path
     assert auth.is_public_path(path) is False
 
 
-@pytest.mark.parametrize("path", ["/health", "/auth/login", "/mcp/abc", "/health/"])
+@pytest.mark.parametrize("path", ["/health", "/auth/login", "/mcp/abc", "/health/", "/sw.js",
+                                  "/static/icon-192.png", "/static/badge-96.png", "/static/icon-180.png"])
 def test_genuinely_public_paths_stay_public(path):
     assert auth.is_public_path(path) is True
+
+
+@pytest.mark.parametrize("path", ["/static/js/app.js", "/static/sw.js", "/static/icon-512.png",
+                                  "/static/../api/hunts", "/sw.js/../api/hunts"])
+def test_only_the_alert_worker_and_its_icons_are_public(path):
+    """Exact paths, not /static/ as a prefix: the dashboard's code stays
+    behind sign-in."""
+    assert auth.is_public_path(path) is False
 
 
 @pytest.mark.parametrize("value,expected", [

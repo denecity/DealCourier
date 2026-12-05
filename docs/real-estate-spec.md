@@ -2,6 +2,16 @@
 
 Status: implemented in 1.2.0. Research date: 2026-10-05.
 
+> **Update (2026-12-04):** Direct unblocked connectors (`immostreet`, `immobilier`) and the `realadvisor` `data-props` fix + detail enrichment are specified in [direct-property-connectors-spec.md](direct-property-connectors-spec.md).
+
+> **Since v3** this is history except for §1 (source research, still the basis
+> of `connectors/` and `geo/ch.py`) and §9a (alert emails, `connectors/mailbox.py`).
+> Hunt "kinds" are gone: a flat hunt is the `flat` preset (`pipeline/presets.py`),
+> criteria live in `pipeline/config.py`, the evaluation is the generic pipeline
+> (`pipeline/`, markers and ratings instead of the property prompt), dedupe is in
+> `intake.py`, and the Homes screen became the hunt workspace. See
+> [v3-roadmap.md](v3-roadmap.md) for the current design.
+
 DealCourier was built for second-hand goods: a hunt is a pool of AI-generated
 **search terms**, each marketplace is queried term by term, and the evaluator
 estimates a resale value. Flats and houses work differently. They are found by
@@ -10,7 +20,7 @@ depends mostly on **where** it is and **what it looks like**. Neither is in the
 text the goods evaluator reads.
 
 This spec adds property hunts as a second kind of hunt. They reuse the
-scheduler, evaluation queue, AI client, triage and Discord alerts, and replace
+scheduler, evaluation queue, AI client, triage and alerts, and replace
 the term machinery with a criteria-driven search, a location report, local
 market comparables and a vision pass over the photos.
 
@@ -24,11 +34,12 @@ residential connection.
 | Source | Access | What it exposes | Verdict |
 |---|---|---|---|
 | **flatfox.ch** | Public JSON API `/api/v1/pin/` (bbox search, filters for offer type, category, price, min rooms; max 400 pins) and `/api/v1/public-listing/?pk=…&expand=images` (batched detail) | Exact lat/lon, net/gross rent and charges, rooms, living area, floor, year built/renovated, features (`balconygarden`, `view`, `lift`, ...), furnished/temporary flags, move-in date, full-size image gallery. Many listings carry an `smg_id`, so Homegate/ImmoScout24 inventory appears here too | **Tier 1**, implemented |
-| **realadvisor.ch** | Server-rendered Next.js (RSC stream in `self.__next_f`), 24 listings per page, newest first, slugs `kanton-zug`, `stadt-winterthur`, `8304-wallisellen`; categories `wohnung`, `haus`, `wg-zimmer`; `mieten` and `kaufen`. The slug scheme depends on the place (cities `stadt-*`, smaller municipalities their *main* postcode, which is often not the one nearest the area centre), so `stadt-X`, `{plz}-X`, `{main plz}-X`, `gemeinde-X` are probed once per area and the hit is cached; a slug can also be set per area | Aggregator (SMG portals, flatfox, agencies). Lat/lng, gross rent, CHF/m²/year, rooms, bathrooms, living area, construction year, agency, full image list (public GCS bucket `aggregator-images`). The listing URL only appears in the card HTML; it is joined to the JSON via the card image, whose imgproxy URL base64-encodes the same storage path as `images[0].file_name` | **Tier 1**, implemented |
+| **realadvisor.ch** | Server-rendered HTML with `<div data-props="...">` listing JSON (previously `self.__next_f` until Nov 2026), 24 listings per page, newest first, slugs `kanton-zug`, `stadt-winterthur`, `8304-wallisellen`; categories `wohnung`, `haus`, `wg-zimmer`; `mieten` and `kaufen`. Detail pages expose `original_id` (`smg_id`), `description`, and full `images` | Aggregator (SMG portals, flatfox, newhome, immobilier.ch, icasa, agencies). Lat/lng, gross rent, CHF/m²/year, rooms, bathrooms, living area, construction year, agency, full image list (public GCS bucket `aggregator-images`). Canonical detail URLs are joined from rendered card anchors (`listingSlug` on clickouts) | **Tier 1**, implemented (updated 2026-12-04) |
 | **tutti.ch** (category `realEstate`) | Existing `__NEXT_DATA__` scraper, keyword search | Title, free text, PLZ + place, price as `1'890.- pro Monat`, one thumbnail plus a `big` rendition. No structured rooms/area/coords: these are regex-extracted and geocoded. Strong for private sublets and WG rooms that never reach the portals | **Tier 2**, implemented |
 | anibis.ch | Same backend as tutti, but keyword search is ignored server-side (see `scrapers/anibis.py`) | Unfiltered latest listings only | Not used for property hunts |
-| alle-immobilien.ch | HTML, ~20 per page | Homegate mirror (links out to homegate.ch), no coordinates | Redundant with RealAdvisor, not implemented |
-| immostreet.ch | HTML | No parseable listing items in the server response | Not implemented |
+| **immostreet.ch** | Server-rendered HTML (`<article class="results-item">`), 20/page, newest first (`?sort=dd`), `/in-{slug}` / `/in-{plz}` + `/preis--{max}` | SMG satellite portal (`homegate.ch` & `immoscout24.ch` links + `smg_id`), exact `lat`/`lng`, full gallery (`media2.homegate.ch`), description snippet, rooms, m², floor, available-from, agency | **Tier 1**, implemented (2026-12-04, see [direct-property-connectors-spec.md](direct-property-connectors-spec.md)) |
+| **immobilier.ch** | Server-rendered HTML (`#filter-item-*`, 24/page, `?o=DateSortDesc&px={max}`), `/de/{offer}/{cat}/schweiz/{city}/seite-{n}` + `/api/objects/{id}/description` JSON | Agency-heavy CH portal (Livit, Wohnplus, etc.). Exact `data-latlng`, full photo gallery, net rent + Nebenkosten, rooms, m², full descriptions | **Tier 1**, implemented (2026-12-04, see [direct-property-connectors-spec.md](direct-property-connectors-spec.md)) |
+| alle-immobilien.ch | HTML, ~20 per page | Homegate mirror (same SMG feed as `immostreet.ch`) | Redundant with ImmoStreet & RealAdvisor, not implemented |
 | homegate.ch, immoscout24.ch, comparis.ch | **DataDome** challenge (`captcha-delivery.com`) on pages *and* `api.homegate.ch` | n/a | **Blocked. Deliberately not circumvented.** Covered indirectly via RealAdvisor and Flatfox `smg_id` listings |
 | newhome.ch | Cloudflare managed challenge (intermittent) | n/a | Blocked, not circumvented |
 | students.ch, wgzimmer.ch | 403 / reCAPTCHA on the search form | n/a | Blocked, not circumvented |
@@ -48,7 +59,7 @@ new `PropertySource`.
 | `wms.geo.admin.ch` GetFeatureInfo, layers `ch.bafu.laerm-strassenlaerm_tag` / `_nacht`, `ch.bafu.laerm-bahnlaerm_tag` | Modelled road and rail noise in dB(A) at the point. Not queryable via `identify` (raster), only via WMS | ✓ (test address: 66.7 dB road) |
 | `transport.opendata.ch/v1/locations` + `/v1/connections` | Nearest stops; door-to-door commute to the hunt's anchors (walk to nearest stop + scheduled connection on a weekday 08:00) | ✓ (coordinate `from=` returns nothing, hence the stop step) |
 | Overpass API (OSM) | Supermarkets, parks, schools, nightlife within walking distance | ⚠ frequently 504 / overloaded. Best-effort with mirrors and cache, never blocks an evaluation |
-| swisstopo WMTS / WMS (`wmts.geo.admin.ch`, `wms.geo.admin.ch`) | Map base layers and overlays in the UI (noise, ÖV quality, aerial) | ✓ |
+| Federal WMS (`wms.geo.admin.ch`) | Map overlays in the UI (noise, ÖV quality) | ✓ |
 
 ---
 
@@ -92,8 +103,8 @@ evaluator answers with the attributes, the text and the photo analysis as
 evidence.
 
 `SearchItem.platforms` lists the property sources (`flatfox`, `realadvisor`,
-`tutti`). `min_value_factor`, `eval_hint`, `knowledge_base`, `custom_filters`
-and `discord_webhook_url` keep their meaning.
+`tutti`). `min_value_factor`, `eval_hint`, `knowledge_base` and `custom_filters`
+keep their meaning.
 
 ### 2.2 Listings
 
@@ -265,7 +276,7 @@ eval worker (property listing)
    5. images: fetch, dHash (dedupe again), vision analysis      → 1 vision call
    6. property_evaluation prompt                                → 1 text call
    7. pass = relevant ∧ score ≥ min_score ∧ value_factor ≥ min_value_factor
-            ∧ all custom filters pass ─► Discord alert
+            ∧ all custom filters pass ─► alert
 ```
 
 Sources honour their own delay (`flatfox_delay_seconds` 2 s,
@@ -315,7 +326,7 @@ only make sense for goods.
   inputs rather than sliders, since rent bounds and commute minutes are
   numbers you already know. Persisted server-side like the deal filters. Sort:
   newest, score, value factor, price, CHF/m², commute.
-- **Map**: Leaflet with swisstopo base maps (grey by default, colour, aerial)
+- **Map**: Leaflet with OpenStreetMap (default) and Esri aerial base maps
   and OSM. Markers coloured by score (rose → peach → mint), sized by value
   factor, dashed and translucent when the location is only approximate; a
   canvas renderer instead of clustering, which keeps every listing visible at
@@ -414,7 +425,7 @@ saved-search alert emails are read from a dedicated mailbox
 
 ## 10. Out of scope / follow-ups
 
-- Homegate / ImmoScout24 / Comparis / Newhome direct access (bot-protected).
+- Homegate / ImmoScout24 / Comparis / Newhome direct access (bot-protected; covered indirectly via `immostreet.ch`, `realadvisor.ch`, `flatfox.ch`, and optional alert emails).
 - Price-history tracking of a listing across re-posts.
 - Isochrone polygons (would need a routing engine).
 - MCP `create_hunt` for property hunts, and "Describe a hunt" drafting a home

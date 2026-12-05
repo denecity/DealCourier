@@ -1,7 +1,7 @@
 """Prompt template editing API."""
 
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -10,6 +10,7 @@ from dealcourier.db.engine import get_session
 from dealcourier.db.models import Prompt
 from dealcourier.ai.client import single_message
 from dealcourier.ai.prompts import get_default_prompt, render_prompt, reset_prompt
+from dealcourier.web.auth import require_admin
 
 router = APIRouter(tags=["prompts"])
 
@@ -63,7 +64,7 @@ def list_available_models():
     }
 
 
-@router.put("/prompts/{prompt_id}/model")
+@router.put("/prompts/{prompt_id}/model", dependencies=[Depends(require_admin)])
 def set_prompt_model(prompt_id: int, data: PromptModelUpdate):
     """Point a prompt at a different model, persisting it to config.yaml."""
     from dealcourier.config import prompt_model_key, set_config_value
@@ -120,7 +121,7 @@ def get_prompt(prompt_id: int):
         session.close()
 
 
-@router.put("/prompts/{prompt_id}")
+@router.put("/prompts/{prompt_id}", dependencies=[Depends(require_admin)])
 def update_prompt(prompt_id: int, data: PromptUpdate):
     session = get_session()
     try:
@@ -145,7 +146,7 @@ def update_prompt(prompt_id: int, data: PromptUpdate):
         session.close()
 
 
-@router.post("/prompts/{prompt_id}/reset")
+@router.post("/prompts/{prompt_id}/reset", dependencies=[Depends(require_admin)])
 def reset_prompt_to_default(prompt_id: int):
     """Discard user edits and restore the prompt DealCourier ships with."""
     prompt = reset_prompt(prompt_id)
@@ -154,7 +155,7 @@ def reset_prompt_to_default(prompt_id: int):
     return _prompt_to_dict(prompt)
 
 
-@router.post("/prompts/{prompt_id}/test")
+@router.post("/prompts/{prompt_id}/test", dependencies=[Depends(require_admin)])
 def test_prompt(prompt_id: int, data: PromptTest):
     """Test a prompt with sample data and return the AI response."""
     session = get_session()

@@ -88,10 +88,10 @@ if ($Setup -or -not $credentials) {
     Write-Host ''
     Write-Host '  Then start DealCourier normally -- the tunnel comes up with it.'
     Write-Host ''
-    Write-Host '  !  Before you point a public hostname at this: every API route' -ForegroundColor Yellow
-    Write-Host '     is unauthenticated. Put a Cloudflare Access policy in front' -ForegroundColor Yellow
-    Write-Host '     of the hostname, or anyone who finds it can wipe the' -ForegroundColor Yellow
-    Write-Host '     database and redirect your Discord alerts.' -ForegroundColor Yellow
+    Write-Host '  !  Before you point a public hostname at this: remote requests' -ForegroundColor Yellow
+    Write-Host '     are refused (503) until Google sign-in (google_client_id /' -ForegroundColor Yellow
+    Write-Host '     google_client_secret) is set in config.yaml, or a Cloudflare' -ForegroundColor Yellow
+    Write-Host '     Access policy is placed in front of the hostname.' -ForegroundColor Yellow
     Write-Host ''
     # Written for Windows PowerShell 5.1, which start.bat invokes -- no ternary
     # operator, no null-coalescing. Asking for it explicitly is success;

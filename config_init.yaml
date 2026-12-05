@@ -3,7 +3,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 # 1. Copy this file to `config.yaml`   (Windows:  copy config_init.yaml config.yaml)
 #                                          (macOS/Linux: cp config_init.yaml config.yaml)
-# 2. Fill in your `api_key` (and optionally a Discord webhook URL).
+# 2. Fill in your `api_key`.
 # 3. Adjust `base_url` / model ids to match your AI provider if you don't use
 #    the OpenRouter defaults below.
 #
@@ -11,7 +11,6 @@
 # precedence over the values in this file:
 #     API_KEY              -> api_key
 #     BASE_URL             -> base_url
-#     DISCORD_WEBHOOK_URL  -> discord_webhook_url
 #     DEALCOURIER_HOST / DEALCOURIER_PORT / DEALCOURIER_DB
 # A `.env` file (gitignored) is loaded automatically by python-dotenv.
 #
@@ -34,8 +33,8 @@ base_url: "https://openrouter.ai/api/v1"
 # Model ids understood by your provider. `default_model` is used for the
 # high-volume listing-evaluation pass; `terms_model` is used for the
 # low-frequency search-term generation (leave empty to reuse default_model).
-# `search_item_model` is used by the "Generate with AI" button in the Search
-# Config tab, which writes a whole search item plus a long knowledge base --
+# `search_item_model` is used by "Describe a hunt" on the start screen, which
+# drafts a whole hunt plus a long knowledge base --
 # worth pointing at your strongest model, since it runs once per new hunt.
 # Each falls back to the previous: search_item_model -> terms_model -> default_model.
 default_model: "deepseek-v4-flash"
@@ -45,16 +44,10 @@ search_item_model: ""
 ai_max_tokens: 4096
 ai_request_timeout_seconds: 60
 
-discord_webhook_url: ""           # optional, see Notifications section below
-
 # ─── UI ──────────────────────────────────────────────
-# Dashboard colour theme. Also settable from the picker in the top-right of the
-# web UI, which writes your choice back here. One of:
-#   midnight | daylight | vaporwave | cottoncandy | matrix | sepia | cyberpunk | abyss
-theme: "midnight"
-
-# Distances are measured from this Swiss postcode (default: Zurich HB).
-home_postcode: "8001"
+# Colour theme, dark or light. Also set under Settings -> Appearance, which
+# writes the choice back here. Home and other places are set per user in Settings.
+theme: "dark"
 
 # ─── Server ──────────────────────────────────────────────
 host: "127.0.0.1"                 # use "0.0.0.0" to expose on your LAN
@@ -64,44 +57,43 @@ log_file: "logs/dealcourier.log"
 log_level: "INFO"                 # DEBUG, INFO, WARNING, ERROR
 
 # ─── Scheduler ──────────────────────────────────────────────
-scrape_interval_minutes: 60        # how often to run a scrape cycle
 eval_workers: 2                       # threads evaluating listings while scraping continues
 
 # ─── Scraper: Global ──────────────────────────────────────
 request_timeout_seconds: 30        # HTTP timeout for all scrapers
-parallel_platforms: true           # scrape a search item's platforms concurrently
-                                   # (a cycle then takes as long as the slowest
-                                   #  platform, not the sum of all of them)
-platform_time_budget_minutes: 20.0 # roughly how long one platform may spend on one
-                                   # search item. Decides how many search terms get
-                                   # sampled from the pool; the most effective terms
-                                   # are picked first. 0 = query the whole pool.
-# ─── Scraper: Tutti ──────────────────────────────────────
-tutti_delay_seconds: 2.0           # seconds between requests
-
 # ─── Scraper: Ricardo ──────────────────────────────────────
-ricardo_delay_seconds: 30.0       # seconds between requests (aggressive rate limiting)
 ricardo_auction_max_hours: 72.0    # skip auctions ending further out than this. A lot
                                    # closing in three weeks is not actionable now, and
                                    # its price is a current bid that will have moved.
                                    # 0 = keep auctions however far out they end.
+                                   # Applies to eBay auctions too.
 
-# ─── Scraper: Anibis ──────────────────────────────────────
-anibis_delay_seconds: 2.0          # seconds between requests
+# ─── Scraper: eBay ───────────────────────────────────────
+# Read through eBay's official Browse API: create a Production keyset at
+# developer.ebay.com (App ID = client id, Cert ID = client secret). For the
+# keyset to activate, eBay asks about marketplace-account-deletion
+# notifications: DealCourier stores no eBay user data, so choose the exemption.
+# Empty = eBay is off. The secret can also come from EBAY_CLIENT_SECRET.
+ebay_client_id: ""
+ebay_client_secret: ""
+ebay_marketplace: "EBAY_CH"        # prices in that site's currency; only items
+                                   # shipping to its country are kept
 
-# ─── Real estate (property hunts) ──────────────────────────────
-flatfox_delay_seconds: 2.0         # Flatfox public API
-realadvisor_delay_seconds: 6.0     # RealAdvisor aggregator pages
-vision_model: ""                   # vision-capable model id for photo analysis,
+# ─── Photos ──────────────────────────────────────────────
+vision_model: ""                   # vision-capable model id for photo markers,
                                    # e.g. "google/gemini-2.5-flash". Empty = off.
 image_analysis_max_images: 6       # photos sent per listing
+
+# ─── Location ──────────────────────────────────────────────
 geo_lookups_enabled: true          # noise, transit class, commutes, building data
 overpass_url: "https://overpass-api.de/api/interpreter"
 
 # ─── Notifications ──────────────────────────────────────
-# DealCourier notifies via a Discord webhook. Create one in Discord:
-#   channel settings -> Integrations -> Webhooks -> New Webhook -> Copy URL.
-# Everything that passes a hunt's filters is notified -- set the thresholds on
-# the hunt itself, not here.
-discord_enabled: false             # master switch for Discord notifications
+# Alerts are web push to the devices each user turns them on for, under
+# Settings -> Alerts (on an iPhone: from the Home Screen app), from the hunts
+# each one switched on (Alert me, in the hunt's Settings). Every pass of those is
+# alerted -- set the bar on the hunt, not here.
+# The key that signs them is generated here on first use; replacing it means
+# every device has to be opened once to subscribe again.
+vapid_private_key: ""
 

@@ -2,7 +2,7 @@
 
 Both of these have already drifted in practice. The evaluation prompt lost a
 whole backfill run to a stored copy that predated `is_relevant`, and the
-search-item generator silently stopped setting `include_auctions` /
+hunt generator silently stopped setting `include_auctions` /
 `include_free` when those fields were added — the AI just never mentioned them,
 so every generated hunt quietly took the defaults.
 
@@ -22,14 +22,15 @@ NOT_AI_GENERATED = {
     "enabled",
     "term_decay",
     "term_min_observations",
-    "term_exploration_share",
-    "term_tail_min_yield",
-    "term_min_runs_before_trimming",
-    # The generator drafts goods hunts. Home hunts are a place, a map and a few
-    # bounds, set up in their own editor (homehunt.js), not described in prose.
-    "kind",
-    "property_criteria",
+    # Which model judges is the owner's cost decision, not the drafter's.
+    "model",
+    "vision_model",
+    # The MCP tools' shorthand for required yes/no markers; the drafter
+    # writes markers.
+    "custom_filters",
 }
+# Fields the drafter answers under a friendlier name (ai/generation.hunt_fields).
+DRAFTED_AS = {"platforms": "sources", "property_criteria": "criteria", "decide": "target_per_day"}
 
 
 def prompt(name):
@@ -49,16 +50,16 @@ def test_generator_covers_every_writable_search_item_field():
     generator silently leaves it at the default forever."""
     from dealcourier.web.routers.search_items import SearchItemCreate
 
-    expected = set(SearchItemCreate.model_fields) - NOT_AI_GENERATED
-    missing = expected - set(properties("search_item_generation"))
-    assert not missing, f"search_item_generation never sets: {sorted(missing)}"
+    expected = {DRAFTED_AS.get(f, f) for f in set(SearchItemCreate.model_fields) - NOT_AI_GENERATED}
+    missing = expected - set(properties("hunt_drafting"))
+    assert not missing, f"hunt_drafting never sets: {sorted(missing)}"
 
 
 @pytest.mark.parametrize("field", ["include_auctions", "include_free"])
 def test_generator_explains_the_per_item_toggles(field):
     """In the schema is not enough — the model needs to be told what the field
     means, or it guesses."""
-    data = prompt("search_item_generation")
+    data = prompt("hunt_drafting")
     assert field in data["user_prompt_template"], f"{field} not in the JSON template"
     assert field in data["system_prompt"], f"{field} has no guidance in the system prompt"
 
@@ -68,8 +69,8 @@ def test_generator_explains_the_per_item_toggles(field):
 def test_evaluation_prompt_asks_for_relevance():
     """The whole term-scoring mechanism is fed by `is_relevant`. A prompt that
     doesn't request it produces evaluations that cost money and teach nothing."""
-    data = prompt("listing_evaluation")
-    assert "is_relevant" in properties("listing_evaluation")
+    data = prompt("listing_extract")
+    assert "is_relevant" in properties("listing_extract")
     assert "is_relevant" in data["response_schema"]["required"]
     assert "is_relevant" in data["user_prompt_template"]
 
@@ -79,7 +80,7 @@ def test_evaluation_prompt_separates_relevance_from_deal_quality():
     scorer treats it as a property of the search term, not of the market. If a
     rewrite ever conflates the two, term scores start tracking today's prices
     and the sampler chases noise."""
-    system = prompt("listing_evaluation")["system_prompt"].lower()
+    system = prompt("listing_extract")["system_prompt"].lower()
     assert "category" in system, "relevance is not defined in terms of category"
     # The decisive case: a correct product at a bad price is still relevant.
     assert "overpriced" in system and "relevant" in system

@@ -1,10 +1,10 @@
 # DealCourier
 
-Automatically scrapes the Swiss marketplaces **tutti.ch**, **ricardo.ch** and **anibis.ch** for items you want, uses an AI model to estimate each listing's fair market value, filters by your rules, and pings you on Discord the moment a good deal appears — so you can be the first to react.
+Runs **hunts** for you: it keeps asking second-hand marketplaces (**tutti.ch**, **ricardo.ch**, **anibis.ch**, **eBay**, **kleinanzeigen.de**) and property sources (**flatfox.ch**, **immostreet.ch**, **realadvisor.ch**, **immobilier.ch**, optional portal alert emails) for what you are after, has an AI model answer your questions about each listing and rate it, ranks it, and pings your phone the moment something good appears — so you can be the first to react.
 
-It also hunts for **flats, houses and WG rooms** on **flatfox.ch**, **realadvisor.ch** and tutti.ch, and judges each one on where it is (commute, noise, public transport, building), what it costs per m² against its neighbours, and what its photos show. See [Finding a home](#finding-a-home).
+A hunt starts from a preset — **flat or house**, **second-hand item**, **job** — or from a sentence ("Describe a hunt"), and is then just its configuration: how listings are asked for, which steps judge them, its metrics (figures, questions and ratings, any of which can gate), and how many passes a day you want. A flat is judged on where it is (commutes, noise, public transport, building), its price per m² against its neighbours and what its photos show; an item on its fair value against the asking price. See [Hunts](#hunts).
 
-The interface is a self-hosted web dashboard (no cloud, no phone app). You run it on your own machine and open it in a browser.
+The interface is a self-hosted web app (installable on a phone), for you and a few people you allow to sign in with Google. You run it on your own machine and open it in a browser.
 
 ```
 2024 Denis Titov  ·  dtitov@ethz.ch
@@ -17,9 +17,9 @@ The interface is a self-hosted web dashboard (no cloud, no phone app). You run i
 2. [Prerequisites](#prerequisites)
 3. [Initial startup (for users)](#initial-startup-for-users)
 4. [Configuration reference](#configuration-reference)
-5. [Setting up a product search](#setting-up-a-product-search)
+5. [Hunts](#hunts)
 6. [Finding a home](#finding-a-home)
-7. [The dashboard tabs](#the-dashboard-tabs)
+7. [The screens](#the-screens)
 8. [Project layout](#project-layout)
 9. [Notifications](#notifications)
 10. [Troubleshooting](#troubleshooting)
@@ -28,14 +28,14 @@ The interface is a self-hosted web dashboard (no cloud, no phone app). You run i
 
 ## How it works
 
-1. You describe what you're hunting for as a **Search Item** in the web UI (e.g. "RTX 4060").
-2. The AI generates a large pool of **search-term variations** (brand names, misspellings, German/English, colloquial terms). The pool is generated once and kept, so each term can build up a track record.
-3. Every run, each marketplace is given a slice of that pool, sampled by how many *relevant* listings each term has actually turned up on that marketplace. Marketplaces are scraped concurrently, and every new listing is stored in a local SQLite database and queued for evaluation the moment it's found — not at the end of the run.
-4. Each new listing is sent to the AI, which returns whether it's even the right kind of product, an estimated fair value (CHF), a confidence score, detected included components, and the result of any custom filters you defined.
-5. Listings that pass your price / profit / value-factor / custom-filter thresholds are marked **passed**.
-6. Passed listings trigger a **Discord webhook** notification (if configured) with price, estimated value, profit, value factor, distance from your location and a link.
+1. You create a **hunt** from a preset or a one-line description (e.g. "a 3.5-room flat near ETH under 2,800" or "mechanical sewing machines to flip").
+2. Its **generators** say how listings are asked for: a pool of AI-generated **search terms** (brand names, misspellings, German/English), each scored on how many *relevant* listings it turns up, or **areas** (a place and a radius) for property sources and alert emails.
+3. Every source runs continuously in its own thread and takes turns between the hunts using it. Listings are stored once, shared by every hunt that wants them, and the same thing seen on two sources is linked.
+4. Each new listing runs through the hunt's **pipeline**, cheapest step first: rules (price, distance, size, area…), location (distance, travel times, a location report), market comparables, then the AI — one cheap call that answers your questions from the text, optionally a vision call for the photos, and a judge that rates the listing on your criteria and estimates its fair value without seeing the asking price.
+5. The **rank** is the weighted mean of those ratings. A listing **passes** when it clears the hunt's gates and its rank reaches the threshold — fixed, or calibrated so you get about the number of passes per day you asked for.
+6. Passes are pushed to your phone right away (web push, no extra app), and go to the hunt's Inbox, where you shortlist, dismiss or move them along a board.
 
-Everything runs locally. The only thing that leaves your machine is the listing text sent to your AI provider for valuation, and the Discord webhook call.
+Everything runs locally. The only things that leave your machine are the listing text sent to your AI provider for valuation, and the alerts, which go encrypted through your browser's push service (Apple, Google, Mozilla or Microsoft) to your devices.
 
 ---
 
@@ -43,7 +43,7 @@ Everything runs locally. The only thing that leaves your machine is the listing 
 
 - **Python 3.11 or newer.** Check with `python --version` (Windows) / `python3 --version` (macOS).
 - An **AI API key** from any OpenAI-compatible provider. DealCourier does not care which vendor — see [Configuration reference](#configuration-reference). The defaults assume [OpenRouter](https://openrouter.ai) because one key gives you access to hundreds of models (including free ones).
-- *(Optional)* a **Discord webhook URL** for push notifications.
+- *(Optional)* a phone for alerts. They need the dashboard on a public HTTPS address (see `scripts/tunnel.ps1`); on an iPhone, iOS 16.4 or newer.
 
 > Recommended (not required): [`uv`](https://docs.astral.sh/uv/) — a fast Python package manager that creates the virtualenv and installs dependencies for you. The startup scripts use it if present, otherwise they fall back to plain `pip`.
 
@@ -81,7 +81,6 @@ Copy `.env.example` to `.env` and fill it in. Environment variables override `co
 ```env
 API_KEY=sk-or-...
 BASE_URL=https://openrouter.ai/api/v1
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
 
 ### 3. Install dependencies & run
@@ -112,7 +111,7 @@ Web dashboard: http://192.168.1.42:8000
 
 Open it in your browser (locally `http://127.0.0.1:8000`). The database and log directories are created automatically on first run, and the default AI prompt templates are seeded.
 
-> **First run note:** the scheduler starts but does **not** scrape immediately — the first cycle runs one interval later. After creating your first Search Item, go to the **Schedule** tab and click **Run Scrape** to kick one off right away.
+> **First run note:** each source starts querying within a few seconds of startup, as soon as some enabled hunt uses it.
 
 ### One-click launchers
 - **Windows:** double-click **`start.bat`** (or run it from a terminal).
@@ -135,7 +134,8 @@ DealCourier sends requests to any endpoint that speaks the OpenAI **Chat Complet
 | `base_url` | Provider's OpenAI-compatible base URL | `https://openrouter.ai/api/v1` |
 | `default_model` | Model id for the high-volume listing-evaluation pass | `deepseek-v4-flash` |
 | `terms_model` | Model id for the low-frequency search-term generation. Empty = reuse `default_model` | `z-ai/glm-5.2` |
-| `search_item_model` | Model id for the **Generate with AI** search-item builder. Runs once per new hunt and writes a whole config plus a long knowledge base, so this is the one worth spending on. Empty = reuse `terms_model` | `anthropic/claude-opus-5` |
+| `search_item_model` | Model id for **Describe a hunt**. Runs once per new hunt and writes a whole configuration plus a long knowledge base, so this is the one worth spending on. Empty = reuse `terms_model` | `anthropic/claude-opus-5` |
+| `vision_model` | Vision-capable model for photo markers. Empty = no photo analysis | `google/gemini-2.5-flash` |
 | `ai_max_tokens` | Max tokens per AI response | `4096` |
 | `ai_request_timeout_seconds` | HTTP timeout for AI calls | `60` |
 
@@ -150,136 +150,118 @@ DealCourier sends requests to any endpoint that speaks the OpenAI **Chat Complet
 | Together | `https://api.together.xyz/v1` | `meta-llama/...` |
 | Ollama (local) | `http://localhost:11434/v1` | `llama3.2` |
 
-**How the key is read** (`src/dealcourier/config.py`): on startup `load_config()` reads `config.yaml` with PyYAML, maps each key onto the `Config` dataclass, resolves `${VAR}` references from the environment, then applies environment overrides (`API_KEY`, `BASE_URL`, `DISCORD_WEBHOOK_URL`, `DEALCOURIER_HOST/PORT/DB`). `python-dotenv` loads `.env` first. The single provider client (`src/dealcourier/ai/providers/openai_compatible_provider.py`) is built once from `api_key` + `base_url` and reused for every call; only the `model` field changes between the eval pass (`default_model`), term generation (`terms_model`), and search-item generation (`search_item_model`).
+**How the key is read** (`src/dealcourier/config.py`): on startup `load_config()` reads `config.yaml` with PyYAML, maps each key onto the `Config` dataclass, resolves `${VAR}` references from the environment, then applies environment overrides (`API_KEY`, `BASE_URL`, `DEALCOURIER_HOST/PORT/DB`). `python-dotenv` loads `.env` first. The single provider client (`src/dealcourier/ai/providers/openai_compatible_provider.py`) is built once from `api_key` + `base_url` and reused for every call; only the `model` field changes between judging (`default_model`, or the hunt's own model), term generation (`terms_model`), hunt drafting (`search_item_model`) and photos (`vision_model`, or the hunt's own).
 
-**Cost tip:** because all calls go to one OpenAI-compatible backend, you can pick any cheap model for the bulk eval pass and a smarter one for term generation — both billed by the same provider. Search-term generation runs once per scrape cycle per search item (cheap), while every new listing triggers one eval call (the cost driver), so keep `default_model` cheap.
+**Cost tip:** because all calls go to one OpenAI-compatible backend, you can pick any cheap model for the bulk eval pass and a smarter one for term generation — both billed by the same provider. Search terms are generated once per hunt (cheap), while every listing that survives the rules costs one or two calls (the cost driver), so keep `default_model` cheap. A hunt can name its own model and vision model in its settings.
 
 ### Would an OpenRouter key work "exactly as well"?
 Yes — and that's now the default. OpenRouter speaks the OpenAI Chat Completions API, so DealCourier treats it like any other OpenAI-compatible backend. The only thing to watch is the **model id format**: OpenRouter expects `vendor/model` (e.g. `z-ai/glm-5.2`, `deepseek/deepseek-chat`), whereas a direct OpenAI/DeepSeek key uses bare model names. Set `base_url` and the model ids to match your provider and it just works.
 
 ### Location
-`home_postcode` (default `"8001"`, Zurich HB) — every listing's distance is measured from this Swiss postcode. Distances come from a bundled GeoNames dataset of all ~3,375 Swiss and Liechtenstein postal codes (`src/dealcourier/data/swiss_postcodes.csv`), so no network call or API key is involved. A postcode that isn't in the dataset (a German or French border town, say) yields **no** distance rather than a guessed one — it shows as `-`.
+Every listing's distance is measured from your Home, set under **Settings → Location** as a postcode or an address (per user; without one, the admin's is used). Other places that matter (work, university) are added under **Settings → Places** and used by hunts for travel times. Locations go through the geo layer (`src/dealcourier/geo/`): a provider per country (Switzerland: geo.admin, transport.opendata.ch, noise, transit class, building register, noise and transit map overlays) and a global one for everywhere else (GeoNames postcodes, Photon geocoding, OSRM travel times, OpenStreetMap and Esri aerial maps). Swiss and Liechtenstein postcodes are bundled in `src/dealcourier/data/postcodes/`; another country's table is downloaded once, the first time a listing there needs it. An unknown postcode yields **no** distance rather than a guessed one — it shows as `-`.
 
-Refresh the dataset with `uv run python scripts/update_postcodes.py`. After changing `home_postcode`, run `uv run python scripts/recompute_distances.py` to re-measure listings already in the database.
+Refresh the bundled tables with `uv run python scripts/update_postcodes.py`.
 
 ### UI
-`theme` — the dashboard colour theme, one of `midnight` (default dark), `daylight` (light), `vaporwave`, `cottoncandy`, `matrix`, `sepia`, `cyberpunk`, `abyss`. Pick it from the dropdown in the top-right of the dashboard and it's written straight back to `config.yaml`, so the choice follows you across browsers and machines instead of living in one browser's local storage. Edit the key by hand if you prefer; the UI picks it up on next load.
+`theme` — `dark` (default) or `light`, picked under **Settings → Appearance** and written back to `config.yaml`.
 
 ### Server
-`host` (`0.0.0.0` = expose on LAN), `port` (default `8000`), `database_path`, `log_file`, `log_level`.
+`host` (`0.0.0.0` = expose on LAN), `port` (default `8000`), `database_path`, `log_file`, `log_level`. Sign-in: `google_client_id`, `google_client_secret`, `allowed_emails` (not checked while sign-in is open: any Google account with a verified address gets in, with full access to every hunt and setting; `users.OPEN_SIGN_IN` and `users.SHARED` switch this back), `allow_local_without_login`. The MCP endpoint for Claude lives at `/mcp/<token>`, one token per user, issued from **Settings → Access**; `mcp_allowed_hosts` lists the public host names it answers to.
 
 ### Scheduler
-`scrape_interval_minutes` (default `60`), `eval_workers` (default `2`). The interval is normally set from the **Schedule** tab, which persists it across restarts and shows the value the scheduler is actually running at. The first cycle fires one interval after startup, not immediately.
+There is no scrape interval. Each source (tutti, ricardo, anibis, eBay, Kleinanzeigen, flatfox, ImmoStreet, RealAdvisor, immobilier.ch, the alert mailbox) has its own thread that takes turns between the hunts using it (the hunt served least goes next) and paces itself:
 
-The Schedule tab also has a real **pause/resume**, likewise persisted — a paused schedule stays paused across a restart rather than quietly resuming.
+- never faster than the source's floor (ricardo 30 s, Kleinanzeigen 15 s, RealAdvisor 6 s, eBay 5 s, ImmoStreet 4 s, immobilier.ch 4 s, the mailbox 60 s, the rest 2 s) or twice its measured response time, and never slower than every 5 minutes;
+- faster after finding something new (gap ×0.7), slower after finding nothing (×1.25), slower still after errors (×2, ×4 when blocked); three blocked answers in a row trip a breaker that re-probes hourly;
+- scaled by the hours of day when that source usually turns up new listings, with a hard cap of queries per hour.
 
-`eval_workers` is the number of background threads that evaluate listings **while scraping is still running** — listings are queued the moment they're inserted, so the AI works through tutti's results while ricardo is still sleeping between its rate-limited requests. Raise it only if your provider's rate limit allows more concurrent requests; each worker is one in-flight AI call.
+The **Activity** screen shows every source's state, gap and last action, the action log, and has **Pause / Resume** (persisted across restarts), **Run now** (all sources, or one) and per-source **Turn off** (the same as the shop toggles). The action log is kept in full for 30 days, then as daily totals per source and hunt.
 
-### Scraper tuning
-Per-marketplace request delays and term limits. Defaults are polite to avoid rate limiting. Ricardo in particular needs a long delay (`ricardo_delay_seconds: 30`).
+`eval_workers` (default `2`) is the number of pipeline workers judging listings while the sources keep querying. Raise it only if your provider's rate limit allows more concurrent requests; each worker is one in-flight AI call. Cheap steps of every queued listing run before any AI step.
 
-| Key | Meaning | Default |
-|---|---|---|
-| `parallel_platforms` | Scrape a search item's marketplaces concurrently. A cycle then takes as long as the slowest one instead of the sum. Concurrency is *between* marketplaces only — never within one, so the per-site delays are still honoured | `true` |
-| `platform_time_budget_minutes` | Roughly how long one marketplace may spend on one search item. Decides how many terms get sampled from the pool: `budget / (delay + measured request time)`. `0` = query the whole pool | `20.0` |
-| `term_tail_min_yield` | Stop querying once the terms left are expected to turn up fewer than this many relevant listings between them. Terms without a track record are never trimmed. `0` = always query the full budget | `0.25` |
+**Ricardo auctions.** Whether auctions and free listings are kept is set **per hunt** (*Include auctions* / *Include free*), not globally. `ricardo_auction_max_hours` (default `72`) skips auctions ending further out than that: a lot closing in three weeks is not actionable now, and its price is a current bid that will have moved. `0` keeps them all. Listings that are *both* an auction and a Sofortkauf count as buyable, so they survive even with auctions turned off. Note that an auction's recorded price is its *current bid*, so a long-running auction's value factor is optimistic and will decay as bids come in. The same bound applies to eBay auctions.
 
-**Ricardo auctions.** Whether auctions and free listings are kept is set **per search item** (the *Include auctions* / *Include free* checkboxes), not globally. Auctions are registered regardless of how far out they end — a lot ending in three weeks is exactly what you want on the radar early — but `ricardo_auction_min_hours` (default `12`) drops any auction ending sooner than that, since there's no point being notified about something you can't realistically bid on in time. Set it to `0` to keep everything that hasn't already ended. Listings that are *both* an auction and a Sofortkauf count as buyable, so they survive even with auctions turned off. Note that an auction's recorded price is its *current bid*, so a long-running auction's value factor is optimistic and will decay as bids come in.
+**eBay** is read through its official Browse API, never its pages (eBay forbids scraping). Create a Production keyset at [developer.ebay.com](https://developer.ebay.com) and enter the App ID and Cert ID under Settings → Scraping (or `ebay_client_id` / `ebay_client_secret` in `config.yaml`, the secret also as `EBAY_CLIENT_SECRET`). When eBay asks about marketplace-account-deletion notifications, choose the exemption: DealCourier stores no eBay user data. `ebay_marketplace` (default `EBAY_CH`) sets the site whose prices and currency are shown; only items that ship to its country come back. eBay anonymises item postcodes, so eBay listings are placed by city when eBay gives one. Without keys eBay shows as *off*.
+
+**Kleinanzeigen** (Germany) has no API; its search page is read the way robots.txt allows: page one of a plain keyword search, newest first, no radius or price filters. Listings arrive in EUR with a German postcode (GeoNames DE is downloaded on first use), so a hunt's distance limit works across the border. Wanted ads ("Suche …", "… gesucht") are dropped. Price limits are compared as plain numbers, so a hunt's CHF band applies to EUR prices as if 1:1.
 
 ### Which search terms actually work
-A term that finds nothing still costs a query — 30 seconds of every run on ricardo. So DealCourier scores each `(search item, marketplace, term)` combination and spends its query budget on the ones that pay.
+A term that finds nothing still costs a query — 30 seconds on ricardo. So DealCourier scores each `(search item, marketplace, term)` combination and spends its queries on the ones that pay.
 
 - **The reward is relevance, not volume.** A broad term committing 200 listings of the wrong product ranks *below* a precise one committing 20 of the right one. That's what the AI's `is_relevant` verdict is for; deal quality is deliberately excluded, since a bad price is a property of the market that day, not of the term.
-- **Old evidence decays**, so a term that stopped working stops being picked, with a half-life of about seven runs.
-- **Selection is weighted random sampling, not a ranking.** A deterministic top-N would lock onto whatever won first.
-- **Nothing gets permanently buried.** Terms without enough runs to have a real score are always queried, and a share of every run re-tests whatever has gone longest without being tried — so a term that was dead last month can come back when the market shifts.
+- **Old evidence decays**, so a term that stopped working stops being picked, with a half-life of about seven queries.
+- **Selection is Thompson sampling, not a ranking.** Each query draws from every term's estimated yield; a proven term wins most draws, an uncertain one still wins some.
+- **Nothing gets permanently buried.** New terms are tried first, in turn, and because the evidence decays no term's score is ever certain — so a term that was dead last month can come back when the market shifts. A hunt's **Pipeline** tab shows the per-term numbers.
 
-Expect roughly a day at the default hourly cadence before the scores mean much; until then everything is treated as untested and simply queried. Open **Search Config → Effectiveness** on any search item to see the per-term numbers.
-
-### Notifications (Discord)
-`discord_enabled`, `discord_webhook_url`, plus optional gating filters: `discord_min_value_factor`, `discord_min_profit`, `discord_max_distance_km`. See [Notifications](#notifications).
+### Notifications
+`vapid_private_key`, the key that signs every alert, generated on first use. Who gets alerts is set per device, not here. See [Notifications](#notifications).
 
 ### Testing
-`uv sync --group dev` then `uv run pytest`. The suite covers the scrape cycle's per-run counters, the per-item filters, scraper parsing, the config writer, and schema migrations from the previous release — no network or API key needed.
+`uv sync --group dev` then `uv run pytest`. The suite covers the connectors (against recorded fixtures), intake, the scheduler's pacing, the pipeline and its components, calibration, the API and user scoping, the config writer and schema migrations — no network or API key needed.
 
 ---
 
-## Setting up a product search
+## Hunts
 
-Go to the **Search Config** tab → **+ New Search Item**. A modal opens with the following fields.
+**+ New hunt** on the start screen offers the presets; **Describe a hunt** drafts a whole hunt from a sentence (*"I want to flip mechanical sewing machines, mostly Bernina and Pfaff, up to 400 CHF, only working machines"*): its preset, sources, thresholds, places, questions, ratings, search-term guidance and a markdown knowledge base with brand tiers and typical Swiss used prices. It runs in the background (up to a minute) and the hunt appears when it is done; point `search_item_model` at the best model you have. The same tools are available to Claude through the MCP endpoint.
 
-### Let the AI fill it in
+A hunt's **Settings** tab holds everything it runs on:
 
-The fastest way to set one up is the **✦ Generate with AI** button at the top of the modal. Describe the hunt in plain language — *"I want to flip mechanical sewing machines, mostly Bernina and Pfaff, budget up to 400 CHF, only working machines"* — and the AI writes **every** field below: name, platforms, both search-term prompts and counts, price/profit/factor thresholds, the evaluation hint, the custom filters, and a full markdown Knowledge Base with brand tiers and typical Swiss used prices.
-
-Nothing is saved automatically. The draft lands in the form for you to review and edit, and you save it like any other item. It takes up to a minute, since it writes several hundred words of knowledge base, but it's a single call that runs once per new hunt — so point `search_item_model` in `config.yaml` at the best model you have access to. Left empty it falls back to `terms_model`, then `default_model`.
-
-### Fields
-
-| Field | What it means |
+| Setting | What it does |
 |---|---|
-| **Name** | The product you're hunting, e.g. `RTX 4060`. Always included as a search term verbatim. |
-| **Platforms** | Which marketplaces to scrape for this item: Tutti, Ricardo, Anibis. (Independent of the global shop toggles in the Schedule tab — a shop must be enabled *globally* and *on the search item* to be scraped.) |
-| **Specific Search Prompt** | Free-text guidance for generating **specific** search terms (exact model numbers, variants). E.g. *"Include OC / Ti variants and the laptop GPU suffixes."* |
-| **General Search Prompt** | Guidance for **general**/broader terms (categories, synonyms, misspellings). E.g. *"Include 'Grafikkarte', 'GPU', 'nvidia 4060'."* |
-| **Specific / General Terms Count** | How many terms of each kind the AI should generate. More terms = broader coverage but slower scrapes. Defaults `50`/`50`. |
-| **Min Price / Max Price (CHF)** | Hard price bounds applied *before* the AI is called (saves tokens on obviously out-of-range listings). |
-| **Min Profit (CHF)** | Only listings whose `estimated_value − price` is at least this are marked passed. |
-| **Min Value Factor** | Only listings whose `estimated_value / price` is at least this are marked passed. `1.5` = item is worth ≥1.5× the asking price. |
-| **Include → Auctions** | On by default. Off drops **auction-only** listings. A Ricardo listing that is *both* an auction and a Sofortkauf is always kept — you can buy it outright, so it isn't really an auction from your side. |
-| **Include → Free items** | Off by default. On keeps listings priced at 0 CHF (*Gratis*, *zu verschenken*). These are scraped either way; this decides whether they survive filtering. |
-| **Evaluation Hint** | Extra context appended to every eval call for this item. E.g. *"Desktop GPU only; typical new price ≈ 300 CHF; full value only with original box."* |
-| **Knowledge Base** | Long-form reference material (markdown) prepended to every eval call. Great for niche categories where the model needs brand tiers, model lineups, condition guides, typical used prices. Because it's a stable prefix reused across every listing for this item, providers with prefix caching serve it at the cheap cache-hit rate after the first call. |
-| **Custom Filters (one per line)** | Yes/no questions the AI answers per listing. Each must produce `{"passed": bool, "reason": "..."}`. A listing passes only if **every** filter passes. E.g. `Is this a standalone desktop GPU? Return true if yes.` / `Is this a laptop? Return false.` |
+| **Sources** | Which sources this hunt uses (a source must also be on globally, under Settings → Marketplaces). |
+| **Search terms** | For term hunts: guidance for specific and general terms and how many of each. Terms are generated once and scored as they are used. |
+| **Where** | For place hunts: areas (place + radius), offer type, kind of home, places that matter with a travel-time limit each, what your alert emails already filter for. |
+| **Metrics** | Everything worked out or asked about each listing, in one list ([docs/metrics-spec.md](docs/metrics-spec.md)). A **formula** is computed from the listing's fields (`price / living_area_m2`); a **question** is answered by the AI from the listing's data, the alert's guarantee, the text or the photos; a **score** is rated 0–100 by the judge and weighted into the rank. A listing missing an input shows —. Give a metric a **pass rule** (min/max, yes/no, allowed values) and it gates, as early as its inputs are known: a price or price-per-m² limit before any AI call, a question after the text is read, a value factor after the judge. **Pinned** metrics show as bullets under the price on each listing; every metric is a column you can show, sort and filter by. Price, rooms, area, noise, transit class, distance, profit, value factor, auctions and free listings are all metrics. |
+| **Passing** | A fixed minimum rank, or a target number of passes per day: the threshold is then calibrated daily on the last 90 days of ranks. The Pipeline tab previews what a target would have given over the last week. |
+| **Alert me** | Push this hunt's passes to your devices. Per person and off until you turn it on; see [Notifications](#notifications). |
+| **Model, vision model** | This hunt's own models; empty uses the global ones. |
+| **Evaluation hint, knowledge base** | Short per-listing guidance and long reference material for the model; the knowledge base is a stable prompt prefix, so providers with prefix caching serve it cheaply. |
 
-### A smart way to set them up
+Settings apply to listings judged from then on; **Re-judge all** on the Pipeline tab judges everything again under today's settings (earlier judgements are kept).
 
-1. **Start narrow, then broaden.** Begin with one marketplace (Tutti is the fastest/cheapest to scrape) and modest term counts (specific `30`, general `20`). Once you see good results, add Ricardo/Anibis and raise counts.
-2. **Always set Min/Max Price.** It's a free pre-filter that skips the AI call entirely for out-of-range listings. Use a generous band (e.g. 50–1500 CHF for a GPU) so you don't miss bundles.
-3. **Set Min Value Factor around 1.3–1.5** to surface actual deals, not fairly-priced items. Combined with **Min Profit** (e.g. 50 CHF) so you only get pinged for things worth the hassle.
-4. **Fill the Knowledge Base for niche items.** For mainstream goods the model already knows fair value; for specialist gear (sewing machines, audio gear, bike groupsets) paste a short markdown cheat-sheet of brand tiers and typical used prices. This dramatically improves valuation accuracy.
-5. **Use Custom Filters to kill common false positives.** Searching "4060" will surface laptops with a 4060, phones, etc. Add filters like *"Is this a standalone GPU? true if yes."* and *"Is this a whole laptop or PC? return false."*
-6. **Keep the Evaluation Hint short and specific** — the Knowledge Base is for the long stuff. The hint is for per-listing rules.
-7. **Tune term counts to the marketplace.** Ricardo rate-limits hard, so high term counts make cycles very long. Keep `ricardo_max_terms` low (e.g. `10–20`) or leave `0` and control via the per-item counts.
-
-After saving, click **Regenerate Terms** to preview what the AI came up with, then head to the Schedule tab and hit **Run Scrape**.
+**Tips.** Set a price band and a distance: they are free and stop most listings before the model. Add a question that must be yes for the common false positive ("Is this a standalone GPU, not a laptop?"). Fill the knowledge base for niche categories. Start with tutti, which answers fastest; ricardo rate-limits hard.
 
 ---
 
 ## Finding a home
 
-**Hunts → New hunt → Home.** A home hunt has no search terms: it is one or more **areas** (a place and a radius), a few bounds (offer type, flat/house/WG room, rooms, price, living area), the **places that matter** to you (work, university — used for commute times), and how strict the judgement is. The full design and the source research are in [docs/real-estate-spec.md](docs/real-estate-spec.md).
+**New hunt → Flat or house.** A flat hunt has no search terms: it is one or more **areas** (a place and a radius), a few bounds (offer type, flat/house/WG room, rooms, price, living area), the **places that matter** to you (work, university — used for travel times), and how strict the judgement is. The research behind the sources and the Swiss location services is in [docs/real-estate-spec.md](docs/real-estate-spec.md) (§1, §9a); the rest of that document is the v1 design.
 
-**Sources.** Flatfox (public JSON API, exact coordinates, full photo galleries), RealAdvisor (an aggregator that also carries Homegate and ImmoScout24 listings) and tutti's real-estate category (private sublets and WG rooms). Homegate, ImmoScout24, Comparis and Newhome put a bot challenge in front of their pages; DealCourier does not try to get around that, and gets their listings through the two aggregators instead. The same flat seen on two sources is linked and judged once.
+**Sources.** Flatfox (public JSON API, exact coordinates, full photo galleries), ImmoStreet (SMG satellite portal carrying Homegate and ImmoScout24 listings with `smg_id`, exact coordinates, galleries and descriptions), RealAdvisor (aggregator carrying Homegate, ImmoScout24, Newhome, immobilier.ch, iCasa and agency listings), immobilier.ch (Swiss agency portal with exact coordinates and galleries) and tutti's real-estate category (private sublets and WG rooms). Homegate, ImmoScout24, Comparis and Newhome put a bot challenge in front of their pages; DealCourier does not try to get around that, and gets their inventory through direct unblocked portals and aggregators instead. The same flat seen on two sources is linked and judged once.
 
 **What each listing gets**, cheapest first, so a flat that is too expensive never costs a lookup and one on a motorway never costs a token:
 
 1. Hard bounds from the hunt (price, rooms, area, area radius, temporary/furnished).
 2. A **location report** from free federal and OpenStreetMap services: public-transport quality class (ÖV-Güteklasse A–D), modelled road and rail noise in dB(A) at the building, morning commute to each of your places, nearest stops, the building register entry (year built, storeys, heating) and nearby shops/parks/schools. Your noise, transit-class and commute limits are applied here.
 3. **Local market comparables**: the median CHF/m² of similar listings already collected within 1.5–6 km, and where this one sits against them.
-4. **Photo analysis** (optional): up to six photos sent to a vision model, which rates condition, kitchen, bathroom and light and lists visible red flags. Set `vision_model` (e.g. `google/gemini-2.5-flash` on OpenRouter) to turn it on.
-5. One evaluation call that weighs all of the above with your priorities: fair price, a 0–100 score, pros and cons, and your must-have questions (balcony, lift, …), answered from the attributes, the text and the photos.
+4. One cheap AI call: is it the right kind of home, and your text questions (balcony, lift, …).
+5. **Photo markers** (optional): up to six photos sent to a vision model, which rates condition, kitchen, bathroom and light and lists visible red flags. Set `vision_model` (e.g. `google/gemini-2.5-flash` on OpenRouter) to turn it on.
+6. The judge: a fair price and a 0–100 rating for location, the home itself and overall, with pros and cons — without seeing the asking price.
 
-A listing passes when it is the right kind of home, its score clears the hunt's minimum and every question passes. Passed homes are alerted on Discord with rent, size, score and the shortest commute.
+A listing passes when it is the right kind of home, every required question holds and its rank reaches the threshold. Passed homes are alerted with rent, size, rank and the shortest commute.
 
-**The Homes tab** is a triage view like Deals, with a list/map toggle. The map uses swisstopo base maps (grey, colour, aerial) and can overlay road and rail noise, public-transport quality classes, and a price-per-m² layer built from every listing collected. Markers are coloured by score and sized by value. The detail pane shows the photo gallery, the location report with the noise level against the WHO guideline and the Swiss limit, the market position, the photo analysis and a mini-map with your places.
+**The Map tab** shows a hunt's listings over base maps and overlays from the countries they are in (OpenStreetMap and Esri aerial everywhere; in Switzerland also road and rail noise and public-transport quality classes), plus a price-per-m² layer. The detail view shows the photo gallery, why it passed or failed, the location report with the noise level against the WHO guideline and the Swiss limit, the market position, the listing's history and a mini-map with your places.
 
-**Config keys:** `flatfox_delay_seconds`, `realadvisor_delay_seconds`, `vision_model`, `image_analysis_max_images`, `geo_lookups_enabled`, `overpass_url` — all editable under **Settings → Real estate**.
+**Config keys:** `vision_model` (Settings → AI models), `image_analysis_max_images` (Settings → Evaluation), `geo_lookups_enabled` (Settings → Location), `overpass_url` (file only).
 
-**Homegate, ImmoScout24 and Comparis alerts.** All three block scraping, but all send saved-search alert emails. Point them at a dedicated mailbox, enter it under **Settings → Listing alert emails** (for Gmail: an App password, not the account password), switch the `comparis` / `homegate` / `immoscout24` sources on in the hunt, and tick what your alert already filters for (balcony, not ground floor). The mailbox is read every 5 minutes, read-only. Alert listings carry an address, rent, rooms, m² and usually one photo, so they get the full location report and price comparison; a Homegate alert is linked to the full Flatfox copy when one exists. Config: `mail_alert_user`, `mail_alert_password` (or `MAIL_ALERT_PASSWORD`), `mail_alert_imap_host`, `mail_alert_poll_minutes`.
+**Homegate, ImmoScout24 and Comparis alerts (optional fallback).** All three block scraping, and most of their inventory is already picked up directly via ImmoStreet, RealAdvisor and Flatfox. If you still want saved-search alert emails as an optional fallback, point them at a dedicated mailbox, enter it under **Settings → Listing alert emails** (for Gmail: an App password, not the account password), switch the `comparis` / `homegate` / `immoscout24` sources on in the hunt, and tick what your alert already filters for (balcony, not ground floor). The mailbox is read every minute or so while alerts keep arriving and every 5 minutes when quiet, read-only. Alert listings carry an address, rent, rooms, m² and usually one photo, so they get the full location report and price comparison; a Homegate/ImmoScout24 alert is linked to the richer ImmoStreet, RealAdvisor or Flatfox copy when one exists. Config: `mail_alert_user`, `mail_alert_password` (or `MAIL_ALERT_PASSWORD`), `mail_alert_imap_host`.
 
 ---
 
-## The dashboard tabs
+## The screens
 
-- **Listings** — Every scraped listing, with filters by **search item** (so hunting product A doesn't surface product B — each card is also badged with the item that found it), platform, pass/fail status, price range, **max distance in km**, and **max hours until auction end**; sortable by date/price/estimated value/value factor/confidence/distance. The distance filter is strict — a listing with no known distance is not shown as "within X km". The auction filter only bounds things that actually have a deadline: Sofortkäufe and classifieds stay visible (nothing is expiring on them), auctions ending later than the threshold are hidden, and auctions that already ended are dropped. Each card shows the AI's reasoning, components detected, and a link to the listing. Use **Unpass** on a card to manually throw out a listing the AI wrongly accepted.
-- **Search Config** — Create / edit / delete Search Items (see above). **✦ Generate with AI** drafts a complete item — including its Knowledge Base — from a one-line description. **Regenerate Terms** triggers a fresh search-term generation for that item. The cached terms and their last-generated timestamp are shown.
-- **Prompts** — Edit the system and user (Jinja2) prompt templates that drive search-term generation, listing evaluation, and AI search-item generation. An edited prompt is tagged **Customized** and is never overwritten by the defaults DealCourier ships with, including across restarts; **Reset** puts it back and re-subscribes it to future default updates. Each prompt also has a **Model** dropdown, populated live from your provider's model list, that sets which model that prompt runs on — `listing_evaluation` → `default_model`, `search_generation` → `terms_model`, `search_item_generation` → `search_item_model`. Selecting one writes the value straight into `config.yaml` (comments and formatting preserved) and takes effect immediately, no restart. Choosing **Inherit** clears the key so it falls back down the chain. Useful for tuning how the AI reasons about value or what JSON it must return. Changes apply on the next scrape/eval cycle. The **Test** button renders a prompt with sample data and shows the AI's raw response.
-- **Schedule** — Everything about *when* scraping happens, and what happened. The status card shows Active/Paused, a live countdown to the next run, and the interval as a set of presets (plus a custom box) pre-filled with what the scheduler is really doing. **Run now** triggers an immediate cycle; **Pause schedule** actually pauses it. While a cycle is running, a small progress card appears with an overall bar and one row per marketplace showing how far through its search terms it is — a 30-minute Ricardo scrape is otherwise completely silent. Below: a summary strip (success rate, median duration, new listings, passed/notified over the last 50 runs), a trend chart, and the run history. **Click any run to expand it** for the per-marketplace breakdown — terms used, found, new, relevant, passed, and how long that marketplace took — plus any error.
-- **Analytics** — Per search item, selectable from a dropdown. Funnel from scraped to notified, relevance and pass rates, value-factor/confidence/distance distributions, per-marketplace hit rates, runs over time, and best/worst search terms. See [Which search terms actually work](#which-search-terms-actually-work).
-- **Settings** — Notifications (webhook, thresholds, test send), **per-hunt Discord channels**, marketplace on/off toggles, and most of `config.yaml`: models, evaluation, location, scraping and per-marketplace tuning. Fields that are only read at startup are marked *restart required*. `host`, `port` and `database_path` stay in the file — changing where the process binds from a page it is serving can only half-apply.
-- **Products** — The auto-built product knowledge base. As listings get evaluated, detected components and their values are aggregated here into a running reference of market prices and value trends. This is the same knowledge the eval pass consults via `get_product_context`.
-- **Logs** — Live, filterable log stream (by level and free-text search) with an auto-scroll toggle. Mirrors what's written to `logs/dealcourier.log`. Lines from a background evaluation worker are tagged with the thread that produced them (`eval-1`, `eval-2`), so concurrent evaluations can be told apart. `log_level` in `config.yaml` controls verbosity here and on the console; the console output is colour-coded by level and subsystem.
+- **Hunts** (start) — a card per hunt: new passes since you last looked, the best of them, passes today and a health line. **+ New hunt** and **Describe a hunt** are here.
+- **A hunt** — five tabs:
+  - **Inbox**: the passes (or any state: new, failed, rejected, near misses, shortlisted, dismissed), with filters generated from the hunt's columns, saved views and the columns you choose per row. Keys: J/K to move, S shortlist, D dismiss, U unpass; swipe on a phone.
+  - **Map**: the same listings on a map (see [Finding a home](#finding-a-home)).
+  - **Shortlist**: a board — contacted, viewing, applied, done — with notes.
+  - **Pipeline**: each step's last 7 days (reached, filled, stopped and why), AI calls and cost, the calibrator with its replay preview, **Re-judge all**, and the search terms' scores.
+  - **Settings**: see [Hunts](#hunts).
+- **Activity** — what every source is doing (state, gap, next query, queries in the last hour against its cap), the action log, AI spend, and the live log.
+- **Settings** — places, alert devices, the alert mailbox, marketplace switches, appearance, most of `config.yaml`, and the MCP link and sign-out. Fields only read at startup are marked *restart required*; `host`, `port` and `database_path` stay in the file.
+
+Prompt templates are seeded defaults stored in the database; an edited one (through `/api/prompts`) is kept across restarts.
 
 ---
 
@@ -287,88 +269,69 @@ A listing passes when it is the right kind of home, its score clears the hunt's 
 
 ```
 src/dealcourier/
-├── main.py               entry point: config → db → logging → eval workers → scheduler → web
+├── main.py               entry point: config → db → logging → prompts → pipeline workers → scheduler → web
 ├── config.py             Config dataclass, YAML load, comment-preserving writes
-├── settings.py           runtime settings in the DB (shop toggles, scrape interval)
-├── timeutil.py           utc_now(); every stored datetime is naive UTC
-├── distance.py           postcode → km from home_postcode
-├── data/                 bundled GeoNames CH+LI postcode dataset (CC BY 4.0)
-├── ai/
-│   ├── client.py         single_message(): one chat completion → parsed JSON
-│   ├── evaluator.py      scores a listing and applies the filters
-│   ├── generation.py     writes config: search terms, full search-item drafts
-│   ├── prompts.py        DEFAULT_PROMPTS, seeding, reset
-│   └── providers/        OpenAI-compatible backend (any vendor)
-├── scrapers/             base (shared price parsing) + tutti / ricardo / anibis
-├── db/                   SQLAlchemy models, engine (WAL), column migrations
-├── scheduler/
-│   ├── runner.py         APScheduler jobs: scrape → queue → notify
-│   └── eval_queue.py     worker pool evaluating listings during the scrape
-├── knowledge/products.py auto-built product price knowledge
-├── notifications/        Discord webhook
+├── settings.py           runtime settings in the DB (shop toggles, pause)
+├── users.py              users, ownership and scoping, MCP tokens, places
+├── intake.py             the one writer: listings, versions, events, entities, hunt matching
+├── connectors/           one class per source (tutti, anibis, ricardo, ebay, kleinanzeigen, flatfox, immostreet, realadvisor, immobilier, mailbox)
+├── geo/                  geo providers: global (GeoNames, Photon, OSRM, OSM) and CH (geo.admin, …)
+├── pipeline/             components, rules, AI steps, decide + calibration, presets, hunt config
+├── realestate/           location report, market comparables, photos, alert-mailbox polling
+├── scheduler/            one thread per connector (pacing, fair share, action log), term scoring
+├── ai/                   OpenAI-compatible client, prompts, term generation and hunt drafting
+├── db/                   models, engine (WAL, migrations), hunts.py (each hunt's own table)
+├── data/                 bundled GeoNames CH+LI postcodes (CC BY 4.0)
+├── notifications/        web push alerts (push.py)
+├── mcp_server.py         hunt tools for Claude (MCP), mounted at /mcp/<token>
 └── web/
-    ├── app.py            FastAPI app, router registration, /static mount
-    ├── routers/          dashboard, search_items, settings, prompts, scheduler, logs
-    └── frontend/
-        ├── templates/index.html   markup only
-        └── static/css, static/js  one JS file per panel, see below
-scripts/                  update_postcodes.py, recompute_distances.py
+    ├── app.py            FastAPI app, sign-in gate, routers, /static, PWA manifest
+    ├── routers/          hunts (workspace), search_items (hunt settings), settings, scheduler, prompts, logs
+    └── frontend/         index.html + plain JS/CSS, no build step
+scripts/                  update_postcodes.py, tunnel.ps1
 tests/                    pytest suite (no network or API key required)
 ```
 
-**The dashboard is plain HTML/CSS/JS with no build step** — FastAPI serves the files directly. The scripts are *classic* scripts, not ES modules, because the markup uses inline `onclick` handlers that need functions on the global scope. That makes load order significant, and `index.html` lists them in dependency order:
+Each hunt has its own table, `hunt_<id>`: a row per listing it matched, with its state, your triage and a column per pipeline output and metric. Listings themselves are shared. The design and its history are in [docs/v3-roadmap.md](docs/v3-roadmap.md).
 
-| File | Role |
-|---|---|
-| `core.js` | Shared globals (`API`, `currentPage`). Must load first. |
-| `utils.js` | `esc`, date/duration helpers, `closeModal` |
-| `theme.js` | Theme list and picker |
-| `listings.js` / `search-items.js` / `prompts.js` / `schedule.js` / `products.js` / `logs.js` | One file per dashboard tab |
-| `main.js` | Tab switching, stats bar, boot. **Must load last** — its init calls depend on every other file. |
-
-If you add a script, add it to the list at the bottom of `index.html`, before `main.js`.
+**The frontend is plain HTML/CSS/JS with no build step.** The scripts are classic scripts, not ES modules, because the markup uses inline `onclick` handlers that need functions on the global scope; `index.html` loads them in dependency order: `utils.js` first, then one file per screen (`start`, `workspace`, `map`, `pipeline`, `huntsettings`, `activity`, `alerts`, `settings`), and `app.js` (routes and boot) last. Every colour is a token in `themes.css`.
 
 ---
 
 ## Notifications
 
-Passed listings are pushed to a **Discord channel** via a webhook.
+Passed listings are pushed to your phone as **web push** alerts: the dashboard, installed as an app, shows them like any other app's notifications. No Discord, no extra app, no account anywhere.
 
 ### Setting it up
 
-1. In Discord: channel → *Edit Channel* → *Integrations* → *Webhooks* → *New Webhook* → **Copy Webhook URL**.
-2. In the dashboard, open the **Schedule** tab → **Notifications** card.
-3. Paste the URL into **Webhook URL**, flip **Enabled** on, hit **Save**.
-4. Hit **Send Test**. A message should appear in the channel within a second.
+Push needs the dashboard on a public HTTPS address (the Cloudflare tunnel, `scripts/tunnel.ps1`); `localhost` works for trying it on the same machine.
 
-The URL is a bearer credential — anyone holding it can post to your channel. It's stored in `config.yaml` (gitignored), masked in the UI after saving, redacted in the logs, and **never sent back to the browser**; the dashboard only ever learns whether *a* webhook is configured. If you'd rather keep it out of the config file entirely, set `DISCORD_WEBHOOK_URL` in `.env` instead — environment variables win over the file.
+- **iPhone / iPad** (iOS 16.4 or newer): open the dashboard in Safari, tap *Share* → **Add to Home Screen**, open DealCourier from the Home Screen and sign in there (it keeps its own sign-in). Then **Settings** → **Alerts** → **Turn on here** and allow notifications. iOS offers push to web pages only inside a Home Screen app.
+- **Android**: open it in Chrome and turn alerts on under **Settings** → **Alerts**. Installing it (*Add to Home screen*) is optional.
+- **A desktop browser**: the same, in Chrome, Edge, Firefox or Safari.
 
-### Status badge
+Then switch on **Alert me** in the Settings of each hunt you want alerts from.
 
-The card's badge says exactly why nothing is arriving:
+**Send test** sends one to every device you turned on and says how many took it. Each device is listed with a **Remove**; **Turn off here** removes the one you are holding.
 
-| Badge | Meaning |
-|---|---|
-| **No webhook** (red) | No URL configured. |
-| **Disabled** (yellow) | URL is set but `discord_enabled` is off — nothing will send. |
-| **Active** (green) | Working. Shows how many passed listings are queued for the next cycle. |
+### Who gets what
 
-**Send Test** deliberately ignores the thresholds below — it checks the webhook itself, not your filter settings, and reports Discord's actual response (401 revoked, 404 deleted, 429 rate-limited).
+A hunt alerts nobody until you switch on **Alert me** in its Settings; from then on every pass of it is pushed, at once, to every device of yours. The switch is per person: hunts are shared, so everyone picks the hunts that buzz their own phone, and a friend's hunt never buzzes yours unless you follow it. **Settings → Alerts** lists the hunts alerting you. There are no alert thresholds: to get fewer, tighten the hunt (or set a passes-per-day target). Re-judged listings are not alerted again. A pass with no device to tell is not marked as alerted; the Alerts card counts them.
 
-### Thresholds
-
-`min_value_factor`, `min_profit` and `max_distance_km` gate which passed listings are worth a push (`0` = off for each). They're **strict about unknowns**: if you set a 25 km bound and a listing's location can't be resolved, it is *not* notified, because it isn't known to qualify. Same for profit when the AI produced no estimated value.
+An alert waits up to a day for a phone that is off. Tapping it opens the listing in its hunt (marked seen, one swipe from the shortlist); on Android an **Open on tutti** (or whichever source) button goes straight to the listing.
 
 ### What an alert looks like
 
-Deliberately compact — these are read on a phone, and an alert that fills the screen is worse than one you can scan:
+Deliberately compact — these are read on a lock screen:
 
-> **[De'Longhi Pinguino mobile Klimaanlage](#)**
-> **250 CHF**  ·  2.4x value  ·  12 km
+> **De'Longhi Pinguino mobile Klimaanlage**
+> 250 CHF · 2.4x value · 12 km
 
-The title links straight to the listing and the photo sits alongside as a thumbnail. Colour-coded by value factor (green ≥2×, orange ≥1.5×, blue otherwise). Unknown values are left out rather than shown as "N/A".
+Unknown values are left out rather than shown as "N/A". A home shows rent, rooms, m², rank and the shortest commute instead. Android also shows the listing's photo; iOS shows the app icon only.
 
-Estimated value, profit, confidence, platform, location and the AI's reasoning are all one tap away in the dashboard, so they're not repeated here.
+### How it works
+
+`notifications/push.py` encrypts each alert for each device and posts it to that device's push service (Apple, Google, Mozilla, Microsoft — only those are accepted as endpoints), signed with this server's VAPID key (`vapid_private_key` in `config.yaml`, generated on first use). The page side is `static/js/alerts.js` and the service worker `/sw.js`, which only shows and opens alerts: no caching, so it can never serve a stale page. A device whose subscription its push service has forgotten is removed; the app sends its subscription again every time it is opened, so a phone that once said yes keeps getting alerts. Replacing the VAPID key orphans every device until the app is next opened on it.
 
 ---
 
@@ -376,8 +339,10 @@ Estimated value, profit, confidence, platform, location and the AI's reasoning a
 
 - **"api_key not configured" in logs** — `api_key` is empty. Set it in `config.yaml` or `.env`. Remember `config.yaml` (not `config_init.yaml`) is the live file.
 - **AI calls fail with HTTP 401/404** — wrong `base_url` or model id for your provider. Double-check the model id format (OpenRouter needs `vendor/model`).
-- **No listings appear** — no enabled Search Items, or all globally-enabled shops are off. Check the Schedule tab.
-- **Ricardo cycles are very slow** — that's expected; Ricardo rate-limits aggressively. Lower `ricardo_max_terms` or the per-item term counts.
+- **No listings appear** — no enabled hunt uses an enabled source, or the scheduler is paused. Check the Activity screen.
+- **Ricardo is slow** — expected: it rate-limits aggressively, so it is asked at most every 30 s and about 90 times an hour.
+- **"This database predates v3"** — a v1.2 database: v3 uses a new schema and does not migrate v1.2 databases directly. Back up and move `data/dealcourier.db` aside to start fresh on v3.
+- **No alerts on an iPhone** — turn them on inside the Home Screen app, not in a Safari tab, and check *Settings → Notifications → DealCourier* on the phone. **Send test** says whether the push service took it.
 - **Port already in use** — change `port` in `config.yaml` or set `DEALCOURIER_PORT`.
 - **Rotating secrets** — `config.yaml` and `.env` are gitignored, but if you ever committed a key historically, rotate it immediately.
 
@@ -390,6 +355,8 @@ Estimated value, profit, confidence, platform, location and the AI's reasoning a
 ## Data attribution
 
 Postal-code coordinates come from [GeoNames](https://www.geonames.org/), used under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bundled extract lives at
-`src/dealcourier/data/swiss_postcodes.csv` and can be regenerated with
-`python scripts/update_postcodes.py`.
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bundled extracts live in
+`src/dealcourier/data/postcodes/` and can be regenerated with
+`python scripts/update_postcodes.py`. Geocoding by [Photon](https://photon.komoot.io/) and
+routing by the [FOSSGIS OSRM servers](https://routing.openstreetmap.de/), both on
+[OpenStreetMap](https://www.openstreetmap.org/copyright) data (ODbL).

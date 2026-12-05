@@ -1,63 +1,134 @@
-"""Mounting the MCP endpoint into the dashboard app.
+"""Mounting the MCP endpoint into the dashboard app, one URL per user.
 
-The secret path is the only thing standing between the public internet and a
-tool that rewrites hunts, so the cases worth pinning are the ones where it is
-absent, weak, or wrong.
+The token in the path is the only thing standing between the public internet
+and a tool that rewrites hunts, so the cases worth pinning are the ones where
+it is absent, wrong, revoked or someone else's.
 """
+
+import json
+from contextlib import asynccontextmanager
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from dealcourier.config import SECRET_KEYS, get_config, set_config_value
+from dealcourier import users
+from dealcourier.config import get_config, set_config_value
+from dealcourier.db.engine import get_session
 from dealcourier.web import mcp_mount
 
+A, B = "a@example.org", "b@example.org"
 
-@pytest.fixture(autouse=True)
-def _unmounted():
-    """Reset the module flag: mounting is a one-shot process-wide side effect."""
+
+@pytest.fixture()
+def two_users(db):
+    set_config_value("allowed_emails", f"{A}, {B}")
+    session = get_session()
+    try:
+        users.sync(session)
+        return users.user_id_for_email(session, A), users.user_id_for_email(session, B)
+    finally:
+        session.close()
+
+
+@pytest.fixture()
+def client(db):
+    @asynccontextmanager
+    async def lifespan(app):
+        async with mcp_mount.lifespan():
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    mcp_mount.mount(app)
+    with TestClient(app, base_url="http://localhost") as c:
+        yield c
     mcp_mount._mounted = False
-    yield
-    mcp_mount._mounted = False
 
 
-def test_not_mounted_without_a_secret(db):
-    """The default. An endpoint that can rewrite hunts must not appear just
-    because someone pointed a tunnel at the dashboard."""
-    assert not get_config().mcp_secret
-
-    app = FastAPI()
-    assert mcp_mount.mount(app) is None
-    assert not any(getattr(r, "path", "") == "/mcp" for r in app.routes)
+HEADERS = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
 
 
-def test_mounted_when_a_secret_is_configured(db):
-    set_config_value("mcp_secret", mcp_mount.new_secret())
-
-    app = FastAPI()
-    path = mcp_mount.mount(app)
-
-    assert path == f"/mcp/{get_config().mcp_secret}"
-    assert any(getattr(r, "path", "") == "/mcp" for r in app.routes)
-
-
-def test_a_weak_secret_is_refused(db):
-    """A hand-typed 'secret' is not one, and a slash would not even route."""
-    for bad in ("hunts", "letmein", "a/b/c-plus-plenty-of-length-here"):
-        set_config_value("mcp_secret", bad)
-        app = FastAPI()
-        assert mcp_mount.mount(app) is None, bad
+def rpc(client, token, method, params=None, session_id=None, id=1):
+    """One JSON-RPC call over streamable HTTP; returns (status, result, session)."""
+    headers = dict(HEADERS, **({"mcp-session-id": session_id} if session_id else {}))
+    body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if id is not None:
+        body["id"] = id
+    res = client.post(f"/mcp/{token}", headers=headers, json=body)
+    data = None
+    for line in res.text.splitlines():
+        if line.startswith("data:"):
+            data = json.loads(line[5:])
+    if data is None and res.text and res.headers.get("content-type", "").startswith("application/json"):
+        data = res.json()
+    return res.status_code, data, res.headers.get("mcp-session-id") or session_id
 
 
-def test_the_secret_is_treated_as_a_credential():
-    """It is a bearer credential in URL form, so it must never be logged or
-    returned by the settings API."""
-    assert "mcp_secret" in SECRET_KEYS
+def call_tool(client, token, name, arguments):
+    status, _, sid = rpc(client, token, "initialize", {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"}})
+    assert status == 200
+    rpc(client, token, "notifications/initialized", session_id=sid, id=None)
+    status, data, _ = rpc(client, token, "tools/call",
+                          {"name": name, "arguments": arguments}, session_id=sid, id=2)
+    assert status == 200
+    result = data["result"]
+    if result.get("isError"):
+        return True, result["content"][0]["text"]
+    return False, result.get("structuredContent") or json.loads(result["content"][0]["text"])
 
 
-def test_new_secret_is_long_and_unique():
-    a, b = mcp_mount.new_secret(), mcp_mount.new_secret()
-    assert a != b
-    assert len(a) >= 32
+def test_an_unknown_token_is_a_404(client, two_users):
+    for token in ("", "nope", "x" * 43, "a/b"):
+        assert client.post(f"/mcp/{token}", headers=HEADERS, json={}).status_code == 404
+
+
+def test_a_users_token_sees_only_their_hunts(client, two_users, monkeypatch, per_user):
+    from dealcourier.mcp_server import create_hunt
+
+    a, b = two_users
+    token_a, token_b = users.issue_mcp_token(a), users.issue_mcp_token(b)
+    monkeypatch.setenv("DEALCOURIER_USER", B)    # stdio as B: lands in B's hunts
+    create_hunt(name="B's bikes")
+    monkeypatch.setenv("DEALCOURIER_USER", A)
+    mine = create_hunt(name="A's lamps")["created"]["id"]
+
+    error, listed = call_tool(client, token_b, "list_hunts", {})
+    assert not error and [h["name"] for h in listed["hunts"]] == ["B's bikes"]
+    error, _ = call_tool(client, token_b, "get_hunt", {"hunt_id": mine})
+    assert error
+    error, _ = call_tool(client, token_b, "update_hunt", {"hunt_id": mine, "name": "mine now"})
+    assert error
+
+    error, listed = call_tool(client, token_a, "list_hunts", {})
+    assert not error and [h["name"] for h in listed["hunts"]] == ["A's lamps"]
+
+
+def test_a_new_token_revokes_the_old_one(client, two_users):
+    a, _ = two_users
+    old = users.issue_mcp_token(a)
+    users.issue_mcp_token(a)
+    assert users.user_id_for_mcp_token(old) is None
+    assert client.post(f"/mcp/{old}", headers=HEADERS, json={}).status_code == 404
+
+
+def test_removing_a_user_from_the_allowlist_revokes_their_token(two_users, allowlist_only):
+    _, b = two_users
+    token = users.issue_mcp_token(b)
+    set_config_value("allowed_emails", A)
+    assert users.user_id_for_mcp_token(token) is None
+
+
+def test_only_the_hash_is_stored(two_users):
+    a, _ = two_users
+    token = users.issue_mcp_token(a)
+    session = get_session()
+    try:
+        from dealcourier.db.models import User
+        assert token not in session.get(User, a).mcp_token_hash
+    finally:
+        session.close()
 
 
 def test_allowed_hosts_include_the_public_name_and_localhost(db):

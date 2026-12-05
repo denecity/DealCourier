@@ -11,9 +11,10 @@ from sqlalchemy import (
     Text,
     JSON,
     ForeignKey,
+    Index,
     UniqueConstraint,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from dealcourier.timeutil import utc_now
 
@@ -22,119 +23,220 @@ class Base(DeclarativeBase):
     pass
 
 
-# Python None stored as SQL NULL rather than the JSON text 'null'. Matters for
-# `property_details`, whose NULL-ness is what separates goods from homes in
-# queries: a JSON 'null' would slip past `IS NULL` and turn up in both views.
-NullableJSON = JSON(none_as_null=True)
+class User(Base):
+    """Someone allowed to sign in. Seeded from `allowed_emails`; see users.py."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    name: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    # SHA-256 of the user's MCP token. Only the hash is kept: the token is a
+    # bearer credential in URL form, shown once when issued.
+    mcp_token_hash: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+
+
+class Place(Base):
+    """A point that matters to one user: home, work, a hunt's commute anchor."""
+
+    __tablename__ = "places"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    label: Mapped[str] = mapped_column(String, nullable=False)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lon: Mapped[float] = mapped_column(Float, nullable=False)
+    country: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class PushDevice(Base):
+    """A browser that said yes to alerts, for one user: where its push service
+    takes messages for it and the keys to encrypt them with (notifications/push)."""
+
+    __tablename__ = "push_devices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    endpoint: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    p256dh: Mapped[str] = mapped_column(String, nullable=False)
+    auth: Mapped[str] = mapped_column(String, nullable=False)
+    label: Mapped[str | None] = mapped_column(String, nullable=True)   # "iPhone", "Windows · Edge"
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+
+
+class HuntAlert(Base):
+    """Someone who wants a hunt's passes pushed to their devices. Opt-in and
+    per person: hunts are shared, whose phone buzzes is each one's own call."""
+
+    # Not "hunt_...": that prefix is how a hunt's own table is told apart
+    # (db/engine._refuse_unmigrated).
+    __tablename__ = "push_hunts"
+    __table_args__ = (UniqueConstraint("hunt_id", "user_id", name="uq_push_hunt"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # Not a foreign key: goes with its hunt's table (db/hunts.drop).
+    hunt_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+
+
+def _default_owner(context) -> int | None:
+    """A hunt created without an owner belongs to the admin.
+
+    The same rule the migration applies to v1 hunts, and what keeps internal
+    callers that predate ownership (tests, scripts) creating visible hunts.
+    """
+    return context.connection.execute(
+        User.__table__.select().with_only_columns(User.id)
+        .order_by(User.is_admin.desc(), User.id).limit(1)
+    ).scalar()
 
 
 class Listing(Base):
+    """One thing on offer at one source, shared by every hunt that wants it.
+
+    Fetched, stored and deduplicated once (v3 roadmap §3). What a source knows
+    beyond these core fields is in `attributes`; what a hunt concluded about
+    the listing is in that hunt's own table (db/hunts.py).
+    """
+
     __tablename__ = "listings"
-    __table_args__ = (
-        UniqueConstraint("platform", "platform_id", name="uq_platform_listing"),
-    )
+    __table_args__ = (UniqueConstraint("source", "source_id", name="uq_source_listing"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    platform: Mapped[str] = mapped_column(String, nullable=False)
-    platform_id: Mapped[str] = mapped_column(String, nullable=False)
-    search_item_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("search_items.id", ondelete="SET NULL"), nullable=True
-    )
-    title: Mapped[str] = mapped_column(String, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    category: Mapped[str | None] = mapped_column(String, nullable=True)
-    price: Mapped[int] = mapped_column(Integer, nullable=False)
-    currency: Mapped[str] = mapped_column(String, default="CHF")
+    source: Mapped[str] = mapped_column(String, nullable=False)
+    source_id: Mapped[str] = mapped_column(String, nullable=False)
     url: Mapped[str] = mapped_column(String, nullable=False)
-    image_url: Mapped[str | None] = mapped_column(String, nullable=True)
-    search_term: Mapped[str | None] = mapped_column(String, nullable=True)
-    seller_name: Mapped[str | None] = mapped_column(String, nullable=True)
-    postcode: Mapped[str | None] = mapped_column(String, nullable=True)
-    location: Mapped[str | None] = mapped_column(String, nullable=True)
-    shipping_cost: Mapped[float] = mapped_column(Float, default=0.0)
-    distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
-    listed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # auction_end_at is set whenever the listing has an auction component;
-    # has_buy_now is set whenever it can be bought outright. A listing can be
-    # both (Ricardo "Auktion + Sofortkauf"), so the two are independent:
-    #   end_at + not buy_now -> pure auction
-    #   end_at + buy_now     -> hybrid, purchasable now, auction also running
-    #   no end_at + buy_now  -> plain fixed-price listing / classified
-    auction_end_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    has_buy_now: Mapped[bool] = mapped_column(Boolean, default=True)
-    scraped_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=utc_now
-    )
-
-    # AI evaluation
-    evaluated: Mapped[bool] = mapped_column(Boolean, default=False)
-    # Is this the category of product the search item is hunting? Deliberately
-    # separate from passed_filters, which ANDs relevance together with price,
-    # profit and value-factor thresholds. Relevance is a property of the search
-    # *term*; deal quality is a property of the market on a given day, so the
-    # term scorer needs this one and not the other.
-    # None = never evaluated (prefiltered listings never reach the model).
-    is_relevant: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    relevance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    eval_reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
-    estimated_value: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    value_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
-    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
-    components: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    component_values: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    filter_results: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-
-    # Outcome
-    passed_filters: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    # Triage, by a human. Two booleans rather than one tri-state because they
-    # are not opposites: dismissing something already shortlisted is a real
-    # sequence, and "neither" is where everything starts.
-    shortlisted: Mapped[bool] = mapped_column(Boolean, default=False)
-    shortlisted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # When, not just whether: a listing the model filtered out and one you threw
-    # out yourself are different things, and the Deals verdict filter treats
-    # "dismissed" as its own state.
-    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # You overruled the model: it passed, you say it should not have. Kept
-    # apart from dismissed_at because the two answer different questions --
-    # dismissing hides a listing from the queue, unpassing corrects the verdict
-    # (passed_filters goes False) while the listing stays visible and stored.
-    # The timestamp is what tells "you unpassed it" from "the model failed it",
-    # and what makes it reversible.
-    unpassed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    notified: Mapped[bool] = mapped_column(Boolean, default=False)
-    notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-
-    # ─── Property listings ──────────────────────────────────────
-    # NULL throughout for goods. See docs/real-estate-spec.md: a flat is judged
-    # mostly on where it is and what the photos show, neither of which is in
-    # the text the goods evaluator reads.
-    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
-    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
-    # exact | address | place | postcode -- how far to trust the pin. Dedupe
+    first_seen: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    last_seen: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="active")  # active | gone
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    currency: Mapped[str] = mapped_column(String, nullable=False, default="")
+    price_period: Mapped[str] = mapped_column(String, nullable=False, default="once")
+    country: Mapped[str | None] = mapped_column(String, nullable=True)
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # exact | address | postcode | place -- how far to trust the pin. Dedupe
     # and the noise lookup only mean something at exact/address precision.
     geo_precision: Mapped[str | None] = mapped_column(String, nullable=True)
-    rooms: Mapped[float | None] = mapped_column(Float, nullable=True)
-    living_area_m2: Mapped[float | None] = mapped_column(Float, nullable=True)
-    image_urls: Mapped[list | None] = mapped_column(NullableJSON, nullable=True)
-    property_details: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
-    geo_report: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
-    market: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
-    image_analysis: Mapped[dict | None] = mapped_column(NullableJSON, nullable=True)
-    image_hash: Mapped[str | None] = mapped_column(String, nullable=True)
-    # 0-100 overall attractiveness from the property evaluator.
-    score: Mapped[float | None] = mapped_column(Float, nullable=True)
-    # The same flat seen earlier on another source. Never evaluated or alerted;
-    # the original is the one you triage.
-    duplicate_of_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("listings.id", ondelete="SET NULL"), nullable=True
-    )
+    postcode: Mapped[str | None] = mapped_column(String, nullable=True)
+    place: Mapped[str | None] = mapped_column(String, nullable=True)
+    address: Mapped[str | None] = mapped_column(String, nullable=True)
+    images: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    attributes: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Listings that are the same thing on several sources share the id of the
+    # one displayed (the richest); NULL for a listing seen on one source only.
+    entity_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
-    search_item: Mapped["SearchItem | None"] = relationship(back_populates="listings")
 
-    @property
-    def is_property(self) -> bool:
-        return self.property_details is not None
+class ListingVersion(Base):
+    """What changed in a listing when it was seen again: only the changed
+    fields, as [old, new] (attributes per key). History is normalised results,
+    never source payloads (D6)."""
+
+    __tablename__ = "listing_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    listing_id: Mapped[int] = mapped_column(Integer, ForeignKey("listings.id"), nullable=False, index=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    changed: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class Event(Base):
+    """new | price | text | gone | back, derived from versions and absences."""
+
+    __tablename__ = "events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    listing_id: Mapped[int] = mapped_column(Integer, ForeignKey("listings.id"), nullable=False, index=True)
+    at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    type: Mapped[str] = mapped_column(String, nullable=False)
+    detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class Judgement(Base):
+    """One pipeline decision about one listing for one hunt: every output
+    column it produced, under the configuration that produced it. Added,
+    never overwritten -- re-judging adds another (D6, D10)."""
+
+    __tablename__ = "judgements"
+    __table_args__ = (Index("ix_judgements_hunt_listing", "hunt_id", "listing_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # Not foreign keys: they go with their hunt's table (db/hunts.drop).
+    hunt_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    listing_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    pipeline_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model: Mapped[str | None] = mapped_column(String, nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    outputs: Mapped[dict] = mapped_column(JSON, nullable=False)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # The HuntVersion the hunt was at (db/versions); NULL before versions.
+    config_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class HuntVersion(Base):
+    """A hunt's configuration as saved: every change through the API or the
+    MCP tools adds one, with what changed, so an evaluation can say which
+    configuration judged it and a change can be undone (db/versions)."""
+
+    __tablename__ = "search_item_versions"
+    __table_args__ = (Index("ix_search_item_versions_hunt", "hunt_id", "id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hunt_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pipeline_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    diff: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    note: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class EvaluationLabel(Base):
+    """Whether a listing was actually wanted: good | bad | maybe, set in the
+    app or over MCP. Added, never edited; the latest per listing wins."""
+
+    __tablename__ = "evaluation_labels"
+    __table_args__ = (Index("ix_labels_hunt_listing", "hunt_id", "listing_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hunt_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    listing_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    judgement_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    label: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tags: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source: Mapped[str] = mapped_column(String, nullable=False, default="app")   # app | mcp
+    at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+
+
+class TriageLog(Base):
+    """Every triage action a user took on a hunt's listing, with its note
+    (shortlist, dismiss, unpass, a board move). History, never edited (D6)."""
+
+    __tablename__ = "triage_log"
+    __table_args__ = (Index("ix_triage_hunt_listing", "hunt_id", "listing_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hunt_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    listing_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class SearchItem(Base):
@@ -142,11 +244,13 @@ class SearchItem(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
+    owner_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True, default=_default_owner
+    )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    # "goods" hunts search by generated keyword terms; "property" hunts search
-    # by place + criteria and ignore the whole term machinery. See
-    # docs/real-estate-spec.md for the criteria shape.
-    kind: Mapped[str] = mapped_column(String, default="goods")
+    # Everything the hunt runs on (pipeline/config, pipeline/presets): its
+    # generators, components, markers, ratings, gates, display; v3 §3.
+    config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     property_criteria: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     platforms: Mapped[list] = mapped_column(JSON, default=["tutti"])
     search_terms_specific_prompt: Mapped[str | None] = mapped_column(
@@ -178,6 +282,9 @@ class SearchItem(Base):
     eval_hint: Mapped[str | None] = mapped_column(Text, nullable=True)
     knowledge_base: Mapped[str | None] = mapped_column(Text, nullable=True)
     custom_filters: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # This hunt's text and vision models (D9); NULL uses the global ones.
+    model: Mapped[str | None] = mapped_column(String, nullable=True)
+    vision_model: Mapped[str | None] = mapped_column(String, nullable=True)
 
     # ─── Search-term scoring, per hunt ──────────────────────────
     # These live here rather than in config because the right values depend
@@ -189,24 +296,13 @@ class SearchItem(Base):
     # a slider left untouched reads the default and existing hunts keep working.
     term_decay: Mapped[float | None] = mapped_column(Float, nullable=True)
     term_min_observations: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    term_exploration_share: Mapped[float | None] = mapped_column(Float, nullable=True)
-    term_tail_min_yield: Mapped[float | None] = mapped_column(Float, nullable=True)
-    term_min_runs_before_trimming: Mapped[int | None] = mapped_column(
-        Integer, nullable=True
-    )
 
-    # Route this hunt's alerts to its own Discord channel. NULL (the default)
-    # falls back to the global webhook, so an existing setup keeps working and
-    # only hunts you deliberately split get their own channel.
-    discord_webhook_url: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now, onupdate=utc_now
     )
-
-    listings: Mapped[list["Listing"]] = relationship(back_populates="search_item")
 
 
 class SearchTermStat(Base):
@@ -261,69 +357,48 @@ class SearchTermStat(Base):
     )
 
 
-class Product(Base):
-    __tablename__ = "products"
+class ActionLog(Base):
+    """One connector interaction: what was asked, for whom, and what came back.
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String, nullable=False, unique=True)
-    category: Mapped[str | None] = mapped_column(String, nullable=True)
-    properties: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    estimated_value: Mapped[int] = mapped_column(Integer, nullable=False)
-    value_trend: Mapped[float | None] = mapped_column(Float, nullable=True)
-    sample_count: Mapped[int] = mapped_column(Integer, default=1)
-    last_updated: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=utc_now
-    )
-
-
-class ScrapeRun(Base):
-    __tablename__ = "scrape_runs"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    started_at: Mapped[datetime] = mapped_column(
-        DateTime, nullable=False, default=utc_now
-    )
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    status: Mapped[str] = mapped_column(String, default="running")
-    search_item_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("search_items.id", ondelete="SET NULL"), nullable=True
-    )
-    listings_found: Mapped[int] = mapped_column(Integer, default=0)
-    listings_new: Mapped[int] = mapped_column(Integer, default=0)
-    listings_evaluated: Mapped[int] = mapped_column(Integer, default=0)
-    listings_passed: Mapped[int] = mapped_column(Integer, default=0)
-    notifications_sent: Mapped[int] = mapped_column(Integer, default=0)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-
-
-class ScrapeRunPlatform(Base):
-    """What one marketplace contributed to one scrape run.
-
-    Split out of `ScrapeRun` because its counters are sums across every
-    platform, which hides the thing worth seeing: a run that found 400 listings
-    is a different story if 390 came from anibis at a 0.1% hit rate than if they
-    were spread evenly. Also records the wall-clock each platform took, which is
-    what the per-platform time budget is tuned against.
+    Kept in full for 30 days, then folded into `ActionRollup` (D15). It is
+    what the Engine screen shows, and what the scheduler learns each
+    connector's time-of-day yield from.
     """
 
-    __tablename__ = "scrape_run_platforms"
-    __table_args__ = (
-        UniqueConstraint("scrape_run_id", "platform", name="uq_run_platform"),
-    )
+    __tablename__ = "action_log"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    scrape_run_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("scrape_runs.id", ondelete="CASCADE"), nullable=False
-    )
-    platform: Mapped[str] = mapped_column(String, nullable=False)
-    terms_queried: Mapped[int] = mapped_column(Integer, default=0)
-    terms_available: Mapped[int] = mapped_column(Integer, default=0)
-    listings_found: Mapped[int] = mapped_column(Integer, default=0)
-    listings_new: Mapped[int] = mapped_column(Integer, default=0)
-    listings_relevant: Mapped[int] = mapped_column(Integer, default=0)
-    listings_passed: Mapped[int] = mapped_column(Integer, default=0)
-    seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now, index=True)
+    connector: Mapped[str] = mapped_column(String, nullable=False)
+    # NULL for queries no hunt asked (the mailbox). Not a foreign key: the log
+    # outlives deleted hunts.
+    hunt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    action: Mapped[str] = mapped_column(String, nullable=False)   # the query type
+    query: Mapped[str | None] = mapped_column(String, nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    result: Mapped[str] = mapped_column(String, nullable=False)   # ok | error
+    error_class: Mapped[str | None] = mapped_column(String, nullable=True)
+    found: Mapped[int] = mapped_column(Integer, default=0)
+    new: Mapped[int] = mapped_column(Integer, default=0)
+    # The listings this action brought in, as [hunt id, listing id] pairs: a
+    # run's details follow them through the pipeline.
+    listings: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class ActionRollup(Base):
+    """A day of one connector's actions for one hunt, kept forever (D15)."""
+
+    __tablename__ = "action_rollups"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    day: Mapped[str] = mapped_column(String, nullable=False, index=True)   # YYYY-MM-DD, UTC
+    connector: Mapped[str] = mapped_column(String, nullable=False)
+    hunt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actions: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    found: Mapped[int] = mapped_column(Integer, default=0)
+    new: Mapped[int] = mapped_column(Integer, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class Prompt(Base):

@@ -1,0 +1,98 @@
+{
+ "results": [
+  {
+   "pk": 86390299,
+   "url": "/de/wohnung/neustadt-68-8200-schaffhausen/86390299/",
+   "offer_type": "RENT",
+   "object_category": "APARTMENT",
+   "object_type": "APARTMENT",
+   "price_display": 1980,
+   "price_unit": "monthly",
+   "rent_net": 1730,
+   "rent_charges": 250,
+   "rent_gross": 1980,
+   "description_title": "Altstadtwohnung",
+   "description": "Hell.",
+   "surface_living": 34,
+   "number_of_rooms": "1.5",
+   "floor": 2,
+   "attributes": [
+    {
+     "name": "balconygarden"
+    },
+    {
+     "name": "view"
+    },
+    {
+     "name": "garage"
+    }
+   ],
+   "is_furnished": false,
+   "is_temporary": false,
+   "zipcode": 8200,
+   "city": "Schaffhausen",
+   "public_address": "Neustadt 68, 8200 Schaffhausen",
+   "latitude": 47.6962,
+   "longitude": 8.6324,
+   "moving_date_type": "dat",
+   "moving_date": "2026-12-01",
+   "published": "2026-09-24T08:39:56+02:00",
+   "cover_image": 50162560,
+   "images": [
+    {
+     "url": "https://cdn.flatfox.ch/a.jpg",
+     "url_listing_search": "/thumb/ff/a.jpg"
+    },
+    {
+     "url": "/thumb/ff/b.jpg"
+    }
+   ],
+   "agency": {
+    "name": "Verwaltung AG"
+   },
+   "smg_id": "4003497889"
+  },
+  {
+   "pk": 86390300,
+   "url": null,
+   "offer_type": "RENT",
+   "object_category": "SHARED",
+   "object_type": "SHARED_FLAT",
+   "price_display": 450,
+   "price_unit": "weekly",
+   "rent_net": 1730,
+   "rent_charges": 250,
+   "rent_gross": null,
+   "description_title": "Altstadtwohnung",
+   "description": "Hell.",
+   "surface_living": 34,
+   "number_of_rooms": "1.5",
+   "floor": 2,
+   "attributes": [
+    {
+     "name": "balconygarden"
+    },
+    {
+     "name": "view"
+    },
+    {
+     "name": "garage"
+    }
+   ],
+   "is_furnished": false,
+   "is_temporary": false,
+   "zipcode": 8200,
+   "city": "Schaffhausen",
+   "public_address": "Neustadt 68, 8200 Schaffhausen",
+   "latitude": 47.697,
+   "longitude": 8.633,
+   "moving_date_type": "imm",
+   "moving_date": "2026-12-01",
+   "published": "2026-09-24T08:39:56+02:00",
+   "cover_image": 50162560,
+   "images": [],
+   "agency": 12,
+   "smg_id": ""
+  }
+ ]
+}

@@ -1,826 +1,505 @@
-"""APScheduler-based job runner for scrape/evaluate cycles."""
+"""The scheduler: one thread per connector, paced by what it finds (v3 roadmap §6).
+
+Each connector thread loops: wait for its turn, pick the hunt with the
+smallest recent share of this connector (D14), ask that hunt's generator for a
+query (a term from its pool, one of its areas, or the shared mailbox), fetch,
+hand the sightings to intake, log the action, and set the next gap from what
+came back:
+
+* floor `max(min_gap, 2 × response time)`, so a slow site stays slow; ceiling
+  five minutes, so every connector looks at least that often;
+* new listings → gap ×0.7, nothing new → ×1.25;
+* transient errors ×2, blocked ×4, and after three blocked answers in a row a
+  circuit breaker that re-probes hourly;
+* scaled by the connector's learned hourly yield, then ±20 % jitter;
+* a hard cap of `max_per_hour` queries per connector.
+
+There is no cycle: a hunt's alerts arrive as fast as its connectors find them.
+"""
 
 import logging
+import random
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from collections import Counter, deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
-from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import func, select
+from sqlalchemy import case, delete, func, select
 
+from dealcourier import intake, pipeline
 from dealcourier import settings as app_settings
-from dealcourier.ai.generation import generate_search_terms, get_term_pool
-from dealcourier.config import get_config
+from dealcourier.ai.generation import get_term_pool
+from dealcourier.connectors import Query, registry
+from dealcourier.db import hunts
 from dealcourier.db.engine import get_session
-from dealcourier.db.models import Listing, ScrapeRun, ScrapeRunPlatform, SearchItem
-from dealcourier.distance import distance_km
-from dealcourier.notifications.discord import send_notifications_for_passed
-from dealcourier.scheduler import eval_queue, progress, term_scoring
-from dealcourier.scrapers.anibis import AnibisScraper
-from dealcourier.scrapers.base import BaseScraper
-from dealcourier.scrapers.ricardo import RicardoScraper
-from dealcourier.scrapers.tutti import TuttiScraper
+from dealcourier.db.models import ActionLog, ActionRollup, SearchItem
+from dealcourier.pipeline.config import generators
+from dealcourier.scheduler import term_scoring
 from dealcourier.timeutil import utc_now
 
 logger = logging.getLogger("dealcourier.scheduler")
 
-_scheduler: BackgroundScheduler | None = None
+CONNECTORS = registry()
+CEILING = 300.0             # every connector interacts at least every 5 minutes
+BREAKER_AFTER = 3           # blocked answers in a row...
+BREAKER_PROBE = 3600.0      # ...then re-probe hourly
+SHARE_WINDOW = 6 * 3600     # fair share is measured over the last six hours
+SETTLE_AFTER = 1800         # stop waiting for a term's verdicts after 30 minutes
+FULL_DAYS = 30              # the action log is kept in full this long (D15)
+ROLLED_KEY = "action_log_rolled_through"
+CALIBRATED_KEY = "calibrated_on"
 
-SCRAPERS: dict[str, type[BaseScraper]] = {
-    "tutti": TuttiScraper,
-    "ricardo": RicardoScraper,
-    "anibis": AnibisScraper,
-}
+clock = time.monotonic      # patched by the pacing simulation in the tests
 
-
-def get_scheduler() -> BackgroundScheduler:
-    global _scheduler
-    if _scheduler is None:
-        _scheduler = BackgroundScheduler()
-    return _scheduler
-
-
-def start_scheduler() -> None:
-    """Start the scheduler with default jobs.
-
-    Prefers a persisted scrape interval (set via the UI) over the config default,
-    so restarts keep the user's chosen cadence.
-    """
-    cfg = get_config()
-    scheduler = get_scheduler()
-
-    persisted = app_settings.get_scrape_interval()
-    scrape_minutes = persisted if persisted is not None else cfg.scrape_interval_minutes
-    source = "persisted" if persisted is not None else "config"
-
-    reap_stale_runs()
-
-    scheduler.add_job(
-        run_scrape_cycle,
-        "interval",
-        minutes=scrape_minutes,
-        id="scrape_cycle",
-        replace_existing=True,
-        # One interval out, so the first cycle doesn't fire the instant the app
-        # boots. Passing next_run_time=None here does NOT mean that -- it means
-        # "create the job paused", so the scrape then never ran at all until
-        # something called reschedule_job. Setting the interval from the UI did
-        # exactly that, which is why the schedule appeared to depend on poking
-        # it after every restart.
-        #
-        # Timezone-aware local time, NOT the project's naive-UTC utc_now():
-        # APScheduler reads a naive datetime as local, so a naive UTC value
-        # lands hours in the past east of Greenwich and fires immediately.
-        next_run_time=datetime.now().astimezone() + timedelta(minutes=scrape_minutes),
-        misfire_grace_time=300,  # Still fire if up to 5 min late
-    )
-
-    # The alert mailbox. Scheduled unconditionally and cheap when unused: the
-    # job itself checks whether a mailbox is configured, so setting one up in
-    # the dashboard takes effect without a restart.
-    scheduler.add_job(
-        run_mail_poll,
-        "interval",
-        minutes=max(1, cfg.mail_alert_poll_minutes),
-        id="mail_alerts",
-        replace_existing=True,
-        next_run_time=datetime.now().astimezone() + timedelta(seconds=30),
-        misfire_grace_time=120,
-        max_instances=1,
-    )
-
-    scheduler.start()
-
-    if app_settings.get_schedule_paused():
-        scheduler.get_job("scrape_cycle").pause()
-        logger.info(
-            f"Scheduler started PAUSED (interval {scrape_minutes}m from {source}). "
-            f"Resume it from the Schedule tab."
-        )
-        return
-
-    logger.info(
-        f"Scheduler started. Scrape interval: {scrape_minutes}m ({source}), "
-        f"first run at {scheduler.get_job('scrape_cycle').next_run_time:%H:%M}"
-    )
+_workers: dict[str, "Worker"] = {}
+_stop = threading.Event()
+_paused = False
 
 
-def run_mail_poll() -> None:
-    """Import Homegate/Comparis alert emails. Respects the schedule's pause."""
-    from dealcourier.realestate import mailalerts
-
-    cfg = get_config()
-    if not (cfg.mail_alert_user and cfg.mail_alert_password):
-        return
-    if app_settings.get_schedule_paused():
-        return
-    result = mailalerts.poll()
-    if result.get("emails"):
-        logger.info(
-            f"Mail alerts: {result['emails']} email(s), {result['listings']} listing(s), "
-            f"{result.get('new', 0)} new, {result.get('price_updates', 0)} price update(s), "
-            f"{result.get('skipped', 0)} outside every hunt"
-        )
+def next_gap(gap: float, floor: float, new: int = 0, error: str | None = None) -> float:
+    """The connector's base gap after one answer, within [floor, CEILING]."""
+    factor = 4 if error == "blocked" else 2 if error else 0.7 if new else 1.25
+    return min(max(gap * factor, floor), CEILING)
 
 
-def reap_stale_runs() -> int:
-    """Close scrape runs left `running` by a process that died mid-cycle.
+@dataclass
+class Pending:
+    """A text query whose listings are still being judged. Its term is scored
+    once they are, because the reward is relevance (term_scoring)."""
 
-    Nothing else ever clears them: the row is only finalised at the end of
-    run_scrape_cycle, so a crash or a restart during a 30-minute ricardo scrape
-    strands it as `running` forever. They then sit at the top of the runs table
-    and count as in-flight in every summary.
-    """
+    at: float
+    hunt_id: int
+    term: str
+    ids: list[int]
+    seconds: float
+    decay: float
+
+
+class Worker:
+    """One connector's thread and its pacing state."""
+
+    def __init__(self, name: str, cls):
+        self.name, self.cls = name, cls
+        self.gap = cls.min_gap
+        self.response = 0.0             # rolling seconds per query, gap excluded
+        self.next_at = clock() + random.uniform(0, 10)   # staggered start
+        self.blocked = 0
+        self.share: dict[int, float] = {}   # queries served per hunt, fair-queued
+        self.recent: deque = deque()    # (time, hunt id) of the last six hours, for display
+        self.hour: deque = deque()      # times of the last hour's queries
+        self.served: dict[int, float] = {}
+        self.areas: dict[tuple, float] = {}
+        self.priority: deque = deque()  # hunts asked for by "run now"
+        self.forced = False             # one step regardless of pause
+        self.pending: list[Pending] = []
+        self.matched: dict[int, list[int]] = {}   # the current action's new listings, per hunt
+        self.profile: dict[int, float] = {}
+        self.profile_at = -1e9
+        self.busy: dict | None = None
+        self.last: dict | None = None
+        self.wake = threading.Event()
+        self.connector = None
+
+    @property
+    def floor(self) -> float:
+        return max(self.cls.min_gap, 2 * self.response)
+
+    # ─── The loop ───────────────────────────────────────────────────
+
+    def run(self) -> None:
+        while not _stop.is_set():
+            try:
+                self.settle()
+                wait = self.wait()
+                if wait > 0:
+                    self.wake.wait(min(wait, 30))
+                    self.wake.clear()
+                    continue
+                self.step()
+            except Exception as e:
+                logger.error(f"{self.name}: scheduler step failed: {e}", exc_info=True)
+                self.next_at = clock() + CEILING
+        self.settle(final=True)
+        if self.connector is not None:
+            self.connector.close()
+
+    def off(self) -> str | None:
+        """Why this connector is not querying at all, or None."""
+        if not (self.cls.sources or {self.name}) & set(app_settings.get_enabled_shops()):
+            return "off"
+        if not self.cls.configured():
+            return "off"
+        return "paused" if _paused else None
+
+    def wait(self) -> float:
+        """Seconds until the next query may go out."""
+        reason = self.off()
+        if reason == "off" or (reason and not self.forced):
+            return 30.0
+        if self.forced:
+            return 0.0
+        now = clock()
+        while self.hour and self.hour[0] < now - 3600:
+            self.hour.popleft()
+        if len(self.hour) >= self.cls.max_per_hour:
+            return self.hour[0] + 3600 - now
+        return self.next_at - now
+
+    def step(self) -> dict | None:
+        """Ask one query; returns the logged action, or None if no hunt wants one."""
+        self.forced = False
+        if self.connector is None:
+            self.connector = self.cls()
+        session = get_session()
+        try:
+            job = self.job(session)
+        finally:
+            session.close()
+        if job is None:
+            self.next_at = clock() + 60     # nothing to ask; look again in a minute
+            return None
+        hunt, query, label, decay = job
+        self.matched = {}
+        self.busy = {"hunt_id": hunt.id if hunt else None, "hunt": hunt.name if hunt else None,
+                     "query": label}
+        try:
+            found, new, error, seconds, retry_after = self.act(hunt, query, label, decay)
+        finally:
+            self.busy = None
+        self.pace(new, error, seconds, retry_after)
+        return self.log(hunt, query.type, label, seconds, error, found, new,
+                        [[h, i] for h, ids in self.matched.items() for i in ids])
+
+    # ─── Fair share and generators ──────────────────────────────────
+
+    def job(self, session):
+        """(hunt, query, label, term decay) for the next query, or None."""
+        if "inbox" in self.cls.query_types:
+            return None, Query("inbox"), "inbox", None
+        eligible = [item for item in session.scalars(select(SearchItem).where(SearchItem.enabled == True))
+                    if self.name in (item.platforms or []) and self.generator(item)]
+        if not eligible:
+            return None
+        now = clock()
+        while self.recent and self.recent[0][0] < now - SHARE_WINDOW:
+            self.recent.popleft()
+        # Fair queuing: the hunt served least goes next. A hunt that is new
+        # or back from a pause joins at the lowest current count rather than
+        # at its own, or it would have the connector to itself until it had
+        # caught up with everyone else's history.
+        par = min((self.share[h.id] for h in eligible if h.id in self.share), default=0.0)
+        for h in eligible:
+            self.share[h.id] = max(self.share.get(h.id, par), par)
+        by_id = {h.id: h for h in eligible}
+        order = [by_id[h] for h in self.priority if h in by_id]
+        self.priority.clear()
+        order += sorted(eligible, key=lambda h: (self.share[h.id], self.served.get(h.id, 0.0)))
+        for hunt in order:
+            made = getattr(self, self.generator(hunt))(session, hunt)
+            if made is not None:
+                self.recent.append((now, hunt.id))
+                self.share[hunt.id] += 1
+                self.served[hunt.id] = now
+                # Plain data: the session closes before the fetch.
+                return (SimpleNamespace(id=hunt.id, name=hunt.name), *made)
+        return None
+
+    def generator(self, hunt) -> str | None:
+        """Which of the hunt's generators this connector can answer; places first."""
+        gens = generators(hunt)
+        if "areas" in gens and "area" in self.cls.query_types:
+            return "area_query"
+        if "terms" in gens and "text" in self.cls.query_types:
+            return "text_query"
+        return None
+
+    def text_query(self, session, hunt):
+        pool = get_term_pool(hunt)
+        waiting = {p.term for p in self.pending if p.hunt_id == hunt.id}
+        # Not a term already in flight: its last use is only recorded once
+        # its verdicts are in, so the cold-start order would pick it again.
+        tune = term_scoring.tuning(hunt)
+        term = term_scoring.pick([t for t in pool if t not in waiting] or pool,
+                                 term_scoring.get_stats(session, hunt.id, self.name), tune=tune)
+        return None if term is None else (Query("text", {"term": term}), term, tune.decay)
+
+    def area_query(self, session, hunt):
+        from dealcourier.realestate import scrape
+        from dealcourier.pipeline.config import Criteria
+
+        criteria = Criteria.from_item(hunt)
+        if not criteria.areas:
+            return None
+        area = min(criteria.areas, key=lambda a: self.areas.get((hunt.id, a.label), 0.0))
+        self.areas[(hunt.id, area.label)] = clock()
+        known = scrape.known_ids(session, hunt.id, self.name)
+        return scrape.area_query(area, criteria, known), area.label, None
+
+    # ─── Fetch and store ────────────────────────────────────────────
+
+    def act(self, hunt, query: Query, label: str, decay):
+        """(found, new, error, seconds, retry_after) for one query. New counts
+        rows new to any hunt: an area answer serves every hunt it covers."""
+        if query.type == "inbox":
+            from dealcourier.realestate import mailalerts
+
+            r = mailalerts.poll(self.connector)
+            self.matched = r.get("matched") or {}
+            return r["listings"], r.get("new", 0), r["error"], r["seconds"], None
+        answer = self.connector.fetch(query)
+        hunt_id = hunt.id
+        try:
+            matched = intake.submit(intake.Batch(
+                answer.sightings, query, hunt_id, label if query.type == "text" else None,
+                source=self.name, present=answer.present)).result()
+        except Exception as e:
+            logger.error(f"Storing {self.name} results for '{label}' failed: {e}")
+            matched = {}
+        self.matched = matched
+        if query.type == "text":
+            self.pending.append(Pending(clock(), hunt_id, label, matched.get(hunt_id, []),
+                                        answer.seconds, decay))
+        new = sum(len(ids) for ids in matched.values())
+        return len(answer.sightings), new, answer.error, answer.seconds, answer.retry_after
+
+    def pace(self, new: int, error: str | None, seconds: float, retry_after: float | None) -> None:
+        now = clock()
+        self.hour.append(now)
+        if seconds > 0:
+            self.response = seconds if not self.response else 0.7 * self.response + 0.3 * seconds
+        self.blocked = self.blocked + 1 if error == "blocked" else 0
+        self.gap = next_gap(self.gap, self.floor, new, error)
+        wait = min(max(self.gap * self.hour_factor() * random.uniform(0.8, 1.2), self.floor), CEILING)
+        if retry_after:
+            wait = max(wait, retry_after)
+        if self.blocked >= BREAKER_AFTER:
+            logger.warning(f"{self.name}: blocked {self.blocked} times in a row; next probe in an hour")
+            wait = BREAKER_PROBE
+        self.next_at = now + wait
+
+    def hour_factor(self) -> float:
+        """How much longer than usual to wait at this hour of day (0.5-2),
+        from the last two weeks of this connector's yield per hour (UTC)."""
+        if clock() - self.profile_at > 3600:
+            self.profile_at = clock()
+            session = get_session()
+            try:
+                rows = session.execute(
+                    select(func.strftime("%H", ActionLog.at), func.count(), func.sum(ActionLog.new))
+                    .where(ActionLog.connector == self.name,
+                           ActionLog.at >= utc_now() - timedelta(days=14))
+                    .group_by(func.strftime("%H", ActionLog.at))).all()
+            finally:
+                session.close()
+            total = sum(n for _, n, _ in rows)
+            overall = sum(new or 0 for _, _, new in rows) / total if total else 0
+            self.profile = {int(hour): min(max(overall / ((new or 0) / n) if new else 2.0, 0.5), 2.0)
+                            for hour, n, new in rows if overall and n >= 20}
+        return self.profile.get(utc_now().hour, 1.0)
+
+    def log(self, hunt, action: str, label: str, seconds: float, error, found: int, new: int,
+            listings: list | None = None) -> dict:
+        entry = {"at": utc_now(), "connector": self.name, "hunt_id": hunt.id if hunt else None,
+                 "action": action, "query": label[:200], "duration_ms": round(seconds * 1000),
+                 "result": "error" if error else "ok", "error_class": error,
+                 "found": found, "new": new, "listings": listings or None}
+        session = get_session()
+        try:
+            session.add(ActionLog(**entry))
+            session.commit()
+        finally:
+            session.close()
+        self.last = {**{k: v for k, v in entry.items() if k != "listings"}, "at": entry["at"].isoformat(),
+                     "hunt": hunt.name if hunt else None}
+        counts = f"{error + ' error':>20}" if error else f"{found:>4} found, {new:>4} new"
+        logger.info(f"{self.name:<11} {counts}  ·  {label}" + (f"  ({hunt.name})" if hunt else ""))
+        return entry
+
+    # ─── Term rewards ───────────────────────────────────────────────
+
+    def settle(self, final: bool = False) -> None:
+        """Score the terms whose listings have all been judged (or waited
+        long enough). Empty answers are scored too: a term going quiet is
+        exactly the signal that should demote it."""
+        if not self.pending:
+            return
+        now = clock()
+        session = get_session()
+        try:
+            keep = []
+            for hunt_id in {p.hunt_id for p in self.pending}:
+                mine = [p for p in self.pending if p.hunt_id == hunt_id]
+                try:
+                    verdicts = _verdicts(session, hunt_id, [i for p in mine for i in p.ids])
+                except Exception:       # the hunt was deleted meanwhile
+                    continue
+                for p in mine:
+                    seen = [verdicts[i] for i in p.ids if i in verdicts]
+                    if not final and now - p.at < SETTLE_AFTER and any(v.state == "new" for v in seen):
+                        keep.append(p)
+                        continue
+                    term_scoring.record_observation(
+                        session, search_item_id=hunt_id, platform=self.name, term=p.term,
+                        commits=len(p.ids), relevant=sum(1 for v in seen if v.is_relevant is True),
+                        # Prefiltered listings never reach the model and leave
+                        # is_relevant NULL; they say nothing about the term.
+                        evaluated=sum(1 for v in seen if v.is_relevant is not None),
+                        query_seconds=p.seconds, decay=p.decay)
+            session.commit()
+            self.pending = keep
+        except Exception as e:
+            session.rollback()
+            logger.error(f"{self.name}: scoring terms failed: {e}")
+        finally:
+            session.close()
+
+    def status(self) -> dict:
+        now = clock()
+        state = (self.off() or ("fetching" if self.busy else "breaker" if self.blocked >= BREAKER_AFTER
+                                else "capped" if len(self.hour) >= self.cls.max_per_hour else "waiting"))
+        return {"name": self.name, "country": self.cls.country, "state": state,
+                "gap": round(self.gap, 1), "floor": round(self.floor, 1),
+                "next_in_seconds": max(0, round(self.next_at - now)),
+                "actions_last_hour": sum(1 for t in list(self.hour) if t >= now - 3600),
+                "cap": self.cls.max_per_hour, "busy": self.busy, "last": self.last,
+                "shares": dict(Counter(h for _, h in list(self.recent)))}
+
+
+def _verdicts(session, hunt_id: int, listing_ids: list[int]) -> dict:
+    """listing id -> (state, is_relevant) in one hunt. The commit first drops
+    this session's read snapshot, so the workers' verdicts are visible."""
+    session.commit()
+    t = hunts.table(session.connection(), hunt_id)
+    out = {}
+    for start in range(0, len(listing_ids), 500):
+        out.update({r.listing_id: r for r in session.execute(
+            select(t.c.listing_id, t.c.state, t.c.is_relevant)
+            .where(t.c.listing_id.in_(listing_ids[start:start + 500])))})
+    return out
+
+
+# ─── Housekeeping ───────────────────────────────────────────────────
+
+def roll_up() -> int:
+    """Fold each complete day of the action log into daily rollups, once,
+    and drop full rows older than 30 days (D15). Returns days rolled up."""
     session = get_session()
     try:
-        stale = session.execute(
-            select(ScrapeRun).where(ScrapeRun.status == "running")
-        ).scalars().all()
-        for run in stale:
-            run.status = "interrupted"
-            run.finished_at = run.finished_at or utc_now()
-            run.error_message = run.error_message or "Process stopped mid-run"
+        today = utc_now().date().isoformat()
+        done = app_settings._get(ROLLED_KEY) or ""
+        since = datetime.fromisoformat(done) + timedelta(days=1) if done else datetime.min
+        days = sorted(d for d in session.scalars(
+            select(func.date(ActionLog.at)).where(ActionLog.at >= since).distinct()) if d < today)
+        for day in days:
+            for connector, hunt_id, n, errors, found, new, ms in session.execute(
+                    select(ActionLog.connector, ActionLog.hunt_id, func.count(),
+                           func.sum(case((ActionLog.result == "error", 1), else_=0)),
+                           func.sum(ActionLog.found), func.sum(ActionLog.new), func.sum(ActionLog.duration_ms))
+                    .where(func.date(ActionLog.at) == day)
+                    .group_by(ActionLog.connector, ActionLog.hunt_id)):
+                session.add(ActionRollup(day=day, connector=connector, hunt_id=hunt_id, actions=n,
+                                         errors=errors or 0, found=found or 0, new=new or 0,
+                                         duration_ms=ms or 0))
+        session.execute(delete(ActionLog).where(ActionLog.at < utc_now() - timedelta(days=FULL_DAYS)))
         session.commit()
-        if stale:
-            logger.info(f"Marked {len(stale)} interrupted run(s) from a previous process")
-        return len(stale)
-    except Exception as e:
-        session.rollback()
-        logger.error(f"Could not reap stale runs: {e}")
-        return 0
+        if days:
+            app_settings._set(ROLLED_KEY, days[-1])
+        return len(days)
     finally:
         session.close()
 
 
-def set_paused(paused: bool) -> bool:
-    """Pause or resume the scrape schedule. Returns the resulting paused state.
+def _housekeeping() -> None:
+    """Every ten minutes: roll up the action log, and re-check Flatfox
+    listings whose premium-only period may have ended. Once a day: calibrate
+    the pass thresholds."""
+    from dealcourier.pipeline import decide
+    from dealcourier.realestate import scrape
 
-    A real control, rather than the interval-poke that was accidentally serving
-    as one. Persisted so it survives a restart -- a paused scheduler that
-    silently resumes on reboot would be worse than no pause button.
-    """
-    scheduler = get_scheduler()
-    job = scheduler.get_job("scrape_cycle")
-    if job is None:
-        return False
-    if paused:
-        job.pause()
-    else:
-        job.resume()
-    app_settings.set_schedule_paused(paused)
-    logger.info(f"Scrape schedule {'paused' if paused else 'resumed'}")
-    return paused
+    while True:
+        try:
+            roll_up()
+            session = get_session()
+            try:
+                released = scrape.release_priority(session)
+                today = utc_now().date().isoformat()
+                if app_settings._get(CALIBRATED_KEY) != today:
+                    decide.calibrate_all(session)
+                    app_settings._set(CALIBRATED_KEY, today)
+            finally:
+                session.close()
+            if released:
+                pipeline.submit(released)
+        except Exception as e:
+            logger.error(f"Scheduler housekeeping failed: {e}")
+        if _stop.wait(600):
+            return
+
+
+# ─── Control ────────────────────────────────────────────────────────
+
+def start_scheduler() -> None:
+    global _paused
+    _paused = app_settings.get_schedule_paused()
+    _stop.clear()
+    for name, cls in CONNECTORS.items():
+        worker = _workers[name] = Worker(name, cls)
+        threading.Thread(target=worker.run, name=f"conn-{name}", daemon=True).start()
+    threading.Thread(target=_housekeeping, name="housekeeping", daemon=True).start()
+    logger.info(f"Scheduler started{' PAUSED' if _paused else ''}: one thread per connector "
+                f"({', '.join(_workers)})")
 
 
 def stop_scheduler() -> None:
-    global _scheduler
-    if _scheduler and _scheduler.running:
-        _scheduler.shutdown(wait=False)
-        logger.info("Scheduler stopped")
+    _stop.set()
+    for worker in _workers.values():
+        worker.wake.set()
+    _workers.clear()
+    logger.info("Scheduler stopped")
 
 
-def current_interval_minutes() -> int:
-    """The interval the scheduler is actually running at.
+def set_paused(paused: bool) -> bool:
+    """Pause or resume every connector. Persisted: a paused scheduler that
+    silently resumed on reboot would be worse than no pause button."""
+    global _paused
+    app_settings.set_schedule_paused(paused)
+    _paused = paused
+    for worker in _workers.values():
+        worker.wake.set()
+    logger.info(f"Scheduler {'paused' if paused else 'resumed'}")
+    return paused
 
-    Read from the live trigger, not from the setting: those disagreed for half a
-    day once and the UI had no way to tell. The persisted value is only the
-    fallback for when no job exists yet.
-    """
-    job = get_scheduler().get_job("scrape_cycle")
-    interval = getattr(getattr(job, "trigger", None), "interval", None)
-    if interval is not None:
-        return max(1, round(interval.total_seconds() / 60))
-    persisted = app_settings.get_scrape_interval()
-    return persisted if persisted is not None else get_config().scrape_interval_minutes
+
+def set_connector_paused(name: str, paused: bool) -> None:
+    """A connector is paused by switching its sources off (the shop toggles)."""
+    cls = CONNECTORS[name]
+    sources = cls.sources or {cls.name}
+    enabled = set(app_settings.get_enabled_shops())
+    app_settings.set_enabled_shops(list(enabled - sources if paused else enabled | sources))
+    if name in _workers:
+        _workers[name].wake.set()
+
+
+def run_now(connector: str | None = None, hunt: SearchItem | None = None) -> list[str]:
+    """Query now: every connector, one connector, or every connector a hunt
+    uses (that hunt first). Runs once even while paused. Returns the
+    connectors woken."""
+    woken = []
+    for worker in _workers.values():
+        if connector and worker.name != connector:
+            continue
+        if hunt is not None:
+            if worker.name not in (hunt.platforms or []):
+                continue
+            worker.priority.append(hunt.id)
+        worker.forced = True
+        worker.wake.set()
+        woken.append(worker.name)
+    return woken
 
 
 def get_scheduler_status() -> dict:
-    """Everything the Schedule tab needs to say what the scheduler is doing."""
-    from dealcourier.scheduler import progress
-
-    scheduler = get_scheduler()
-    job = scheduler.get_job("scrape_cycle")
-    next_run = job.next_run_time if job else None
-    # APScheduler represents "paused" as a job with no next fire time, so this
-    # is the same condition the bug produced -- but now it can only happen
-    # because the user asked for it.
-    paused = job is not None and next_run is None
-
-    seconds_until = None
-    if next_run is not None:
-        # Compared against aware local time. next_run carries APScheduler's own
-        # timezone, so tagging naive UTC with it would be off by the offset.
-        seconds_until = max(
-            0, round((next_run - datetime.now(next_run.tzinfo)).total_seconds())
-        )
-
-    return {
-        "running": scheduler.running,
-        "paused": paused,
-        "interval_minutes": current_interval_minutes(),
-        "next_run": next_run.isoformat() if next_run else None,
-        "next_run_in_seconds": seconds_until,
-        "active_run": progress.snapshot(),
-        "queued_evaluations": eval_queue.pending(),
-    }
-
-
-def update_scrape_interval(minutes: int) -> int:
-    """Update the scrape interval and persist it across restarts.
-
-    Returns the interval the scheduler ended up on, read back from the live
-    trigger. Raises if either half fails, so the API can report a real failure
-    instead of always answering "updated" -- the persist step used to swallow
-    its own errors, making a lost setting indistinguishable from a saved one.
-    """
-    if minutes < 1:
-        raise ValueError("Interval must be at least 1 minute")
-
-    scheduler = get_scheduler()
-    if scheduler.get_job("scrape_cycle") is None:
-        raise RuntimeError("Scheduler is not running")
-
-    scheduler.reschedule_job("scrape_cycle", trigger="interval", minutes=minutes)
-    app_settings.set_scrape_interval(minutes)
-
-    applied = current_interval_minutes()
-    logger.info(f"Scrape interval updated to {applied} minutes (persisted)")
-    return applied
-
-
-def trigger_scrape_now() -> None:
-    """Trigger an immediate scrape run (runs in scheduler thread)."""
-    scheduler = get_scheduler()
-    scheduler.add_job(
-        run_scrape_cycle,
-        id="manual_scrape",
-        replace_existing=True,
-    )
-    logger.info("Manual scrape triggered")
-
-
-def run_scrape_cycle() -> None:
-    """Execute one full scrape -> evaluate -> filter -> notify cycle.
-
-    Every enabled hunt is scraped in the same cycle, but each marketplace is
-    visited by exactly ONE worker shared across all of them. That is the whole
-    point: ricardo's 30s inter-request delay is per marketplace, so looping
-    hunts one at a time meant three hunts cost three separate ~20-minute
-    ricardo passes. One worker keeps a cycle bounded no matter how many hunts
-    exist -- it has to fit inside the scrape interval.
-    """
-    cfg = get_config()
-    logger.info("=== Starting scrape cycle ===")
-
-    session = get_session()
-    try:
-        search_items = session.execute(
-            select(SearchItem).where(SearchItem.enabled == True)
-        ).scalars().all()
-
-        if not search_items:
-            logger.info("No enabled search items. Skipping cycle.")
-            return
-
-        enabled_shops = app_settings.get_enabled_shops()
-        plans: list[HuntPlan] = []
-
-        # Everything touching the ORM happens here, on this thread. The
-        # marketplace workers get plain data only.
-        for item in search_items:
-            kind = item.kind or "goods"
-            allowed = (app_settings.PROPERTY_PLATFORMS if kind == "property"
-                       else app_settings.GOODS_PLATFORMS)
-            platforms = [p for p in (item.platforms or ["tutti"])
-                         if p in enabled_shops and p in allowed
-                         # Email-fed sources arrive through the mailbox poller.
-                         and p not in app_settings.MAIL_PLATFORMS]
-            if not platforms:
-                logger.info(f"All marketplaces disabled for '{item.name}', skipping")
-                continue
-
-            run = ScrapeRun(search_item_id=item.id, started_at=utc_now())
-            session.add(run)
-            session.commit()
-
-            plans.append(HuntPlan(
-                item_id=item.id,
-                name=item.name,
-                run_id=run.id,
-                platforms=platforms,
-                # Generated only if this hunt has no pool yet. Property hunts
-                # search by place, not by term, and never get one.
-                pool=get_term_pool(item) if kind == "goods" else [],
-                tuning=term_scoring.tuning(item),
-                kind=kind,
-                criteria=dict(item.property_criteria or {}),
-            ))
-
-        if not plans:
-            logger.info("Nothing to scrape this cycle.")
-            return
-
-        progress.start_cycle([p.name for p in plans])
-        try:
-            results = _scrape_all(session, plans, cfg)
-        finally:
-            progress.finish_cycle()
-
-        # One drain for the whole cycle. The workers queued listings as they
-        # went, so most of this has already happened in parallel with scraping.
-        if any(r.new_ids for hunt in results.values() for r in hunt):
-            logger.info(f"Scraping done; draining {eval_queue.pending()} evaluation(s)")
-            eval_queue.wait_idle()
-
-        cycle_new = cycle_evaluated = cycle_passed = cycle_sent = 0
-        for plan in plans:
-            hunt_results = results.get(plan.item_id, [])
-            run = session.get(ScrapeRun, plan.run_id)
-            new_ids = [i for r in hunt_results for i in r.new_ids]
-            try:
-                run.listings_found = sum(r.found for r in hunt_results)
-                run.listings_new = len(new_ids)
-
-                if new_ids:
-                    run.listings_evaluated = _count_evaluated(session, new_ids)
-                    run.listings_passed = _count_passed(session, new_ids)
-                    # Workers already notify the instant a listing passes; this
-                    # is a backstop for anything that slipped through and is
-                    # normally a no-op.
-                    late = send_notifications_for_passed(new_ids)
-                    if late:
-                        logger.warning(f"{late} notification(s) sent late by the backstop")
-                    run.notifications_sent = _count_notified(session, new_ids)
-
-                _record_term_observations(session, plan.item_id, hunt_results)
-                _record_platform_stats(session, run, hunt_results)
-
-                run.finished_at = utc_now()
-                run.status = "completed"
-                errors = [r.error for r in hunt_results if r.error]
-                if errors:
-                    run.error_message = "; ".join(errors)[:500]
-                session.commit()
-
-                cycle_new += len(new_ids)
-                cycle_evaluated += run.listings_evaluated
-                cycle_passed += run.listings_passed
-                cycle_sent += run.notifications_sent
-            except Exception as e:
-                session.rollback()
-                run = session.get(ScrapeRun, plan.run_id)
-                run.finished_at = utc_now()
-                run.status = "failed"
-                run.error_message = str(e)[:500]
-                session.commit()
-                logger.error(f"Post-processing failed for '{plan.name}': {e}")
-
-        if cycle_new:
-            logger.info(
-                f"Cycle complete: {cycle_new} new, {cycle_evaluated} evaluated, "
-                f"{cycle_passed} passed, {cycle_sent} notified"
-            )
-        else:
-            logger.info("No new listings found this cycle")
-
-    except Exception as e:
-        logger.error(f"Scrape cycle failed: {e}")
-    finally:
-        progress.finish_cycle()
-        session.close()
-
-    logger.info("=== Scrape cycle finished ===")
-
-
-def _count_where(session, listing_ids: list[int], *conditions) -> int:
-    """Count listings among `listing_ids` matching `conditions`.
-
-    The evaluation workers run in their own sessions and threads, so results
-    have to be read back from the database. The commit first drops this
-    session's read snapshot -- without it we'd count against state from before
-    the workers ran and get zeroes.
-    """
-    if not listing_ids:
-        return 0
-    session.commit()
-    return session.execute(
-        select(func.count(Listing.id)).where(
-            Listing.id.in_(listing_ids), *conditions
-        )
-    ).scalar() or 0
-
-
-def _count_evaluated(session, listing_ids: list[int]) -> int:
-    return _count_where(session, listing_ids, Listing.evaluated == True)
-
-
-def _count_passed(session, listing_ids: list[int]) -> int:
-    return _count_where(session, listing_ids, Listing.passed_filters == True)
-
-
-def _count_notified(session, listing_ids: list[int]) -> int:
-    """Counted from the DB, not from a return value: notifications are now sent
-    by the workers as they go, so no single call knows the total."""
-    return _count_where(session, listing_ids, Listing.notified == True)
-
-
-@dataclass
-class TermRecord:
-    """What one search term did on one platform in one run."""
-
-    term: str
-    listing_ids: list[int] = field(default_factory=list)
-    seconds: float = 0.0
-
-
-@dataclass
-class PlatformResult:
-    platform: str
-    found: int = 0
-    new_ids: list[int] = field(default_factory=list)
-    term_records: list[TermRecord] = field(default_factory=list)
-    terms_queried: int = 0
-    terms_available: int = 0
-    seconds: float = 0.0
-    error: str | None = None
-
-
-@dataclass
-class HuntPlan:
-    """One hunt's participation in a cycle, as plain data.
-
-    Built on the scheduler thread so the marketplace workers never touch an ORM
-    object -- SQLAlchemy instances belong to the session that loaded them.
-    """
-
-    item_id: int
-    name: str
-    run_id: int
-    platforms: list[str]
-    pool: list[str]
-    tuning: term_scoring.Tuning
-    kind: str = "goods"
-    criteria: dict = field(default_factory=dict)
-
-
-def _term_budget(session, search_item_id: int, platform: str,
-                 pool_size: int, share: float, cfg) -> int:
-    """How many terms this hunt may query on this marketplace.
-
-    Derived from measured request time plus the configured delay rather than a
-    fixed number, so ricardo's 30s delay produces ~40 terms where tutti's 2s
-    produces the whole pool, without either being hand-tuned.
-
-    `share` is this hunt's slice of the marketplace's global budget. The budget
-    is global and split evenly, so adding a hunt shortens everyone's list rather
-    than lengthening the cycle -- wall-clock has to stay inside the interval.
-
-    There is no separate term cap any more: the time budget is the single
-    answer to "how many terms does this marketplace get", and a second one was
-    only ever a way for the two to disagree.
-    """
-    budget_minutes = (getattr(cfg, "platform_time_budget_minutes", 0.0) or 0.0) * share
-    if budget_minutes <= 0:
-        return pool_size
-
-    delay = getattr(cfg, f"{platform}_delay_seconds", 1.0) or 0.0
-    request = term_scoring.measured_request_seconds(
-        session, search_item_id, platform, fallback=2.0
-    )
-    count = max(1, int((budget_minutes * 60) // (delay + request)))
-    return min(count, pool_size)
-
-
-def _store_listings(session, search_item_id: int, raw_listings, seen: set) -> list[int]:
-    """Insert the not-yet-known listings and return their new IDs."""
-    new_ids: list[int] = []
-    for raw in raw_listings:
-        if raw.platform_id in seen:
-            continue
-        seen.add(raw.platform_id)  # guards duplicates within this batch too
-
-        listing = Listing(
-            platform=raw.platform,
-            platform_id=raw.platform_id,
-            search_item_id=search_item_id,
-            title=raw.title,
-            description=raw.description,
-            category=raw.category,
-            price=raw.price,
-            currency=raw.currency,
-            url=raw.url,
-            image_url=raw.image_url,
-            search_term=raw.search_term,
-            seller_name=raw.seller_name,
-            postcode=raw.postcode,
-            location=raw.location,
-            shipping_cost=raw.shipping_cost,
-            distance_km=distance_km(raw.postcode, raw.location),
-            listed_at=raw.listed_at,
-            auction_end_at=raw.auction_end_at,
-            has_buy_now=raw.has_buy_now,
-            scraped_at=utc_now(),
-        )
-        session.add(listing)
-        session.flush()  # Get the ID
-        new_ids.append(listing.id)
-
-    session.commit()
-    return new_ids
-
-
-def _interleave(assignments: list[tuple[int, list[str]]]) -> list[tuple[int, str]]:
-    """Round-robin one term at a time from each hunt.
-
-    Same total wall-clock as running hunt-by-hunt, but the second hunt's first
-    alert arrives in minute 1 rather than after the first hunt's entire list.
-    On ricardo that is the difference between a minute and twenty.
-    """
-    ordered: list[tuple[int, str]] = []
-    longest = max((len(terms) for _, terms in assignments), default=0)
-    for index in range(longest):
-        for hunt_id, terms in assignments:
-            if index < len(terms):
-                ordered.append((hunt_id, terms[index]))
-    return ordered
-
-
-def _scrape_marketplace(
-    platform: str, plans: list[HuntPlan], cfg
-) -> dict[int, PlatformResult]:
-    """Query one marketplace on behalf of every hunt that uses it.
-
-    One scraper, one session, one `seen` set, and one delay honoured between
-    ALL queries regardless of which hunt a term belongs to. Concurrency stops
-    at the marketplace boundary -- running a single marketplace's terms in
-    parallel would breach the delay that keeps us from being banned.
-    """
-    results = {
-        p.item_id: PlatformResult(platform=platform, terms_available=len(p.pool))
-        for p in plans
-    }
-    scraper_cls = SCRAPERS.get(platform)
-    if scraper_cls is None:
-        logger.warning(f"Unknown platform: {platform}")
-        for result in results.values():
-            result.error = "Unknown platform"
-        return results
-
-    started = time.monotonic()
-    session = get_session()
-    try:
-        share = 1.0 / len(plans)
-        assignments: list[tuple[int, list[str]]] = []
-        for plan in plans:
-            stats = term_scoring.get_stats(session, plan.item_id, platform)
-            budget = _term_budget(session, plan.item_id, platform,
-                                  len(plan.pool), share, cfg)
-            terms = term_scoring.select_terms(plan.pool, stats, budget,
-                                              tune=plan.tuning)
-            assignments.append((plan.item_id, terms))
-            results[plan.item_id].terms_queried = len(terms)
-
-        ordered = _interleave(assignments)
-        if not ordered:
-            return results
-
-        summary = ", ".join(
-            f"{plan.name} {len(terms)}"
-            for plan, (_, terms) in zip(plans, assignments)
-        )
-        logger.info(
-            f"Scraping {platform}: {len(ordered)} terms across "
-            f"{len(plans)} hunt(s) - {summary}"
-        )
-        progress.start_platform(platform, len(ordered))
-
-        # One query for every platform_id we already have, instead of a SELECT
-        # per scraped listing. Shared across hunts, which is what makes "the
-        # first term to find a listing owns it" true rather than accidental.
-        seen = set(
-            session.execute(
-                select(Listing.platform_id).where(Listing.platform == platform)
-            ).scalars().all()
-        )
-
-        # search_multiple walks the term list in order, so the nth on_term call
-        # corresponds to ordered[n] and tells us which hunt the listing is for.
-        position = {"n": 0}
-
-        def on_term(term, listings, seconds):
-            index = position["n"]
-            position["n"] += 1
-            hunt_id = ordered[index][0] if index < len(ordered) else plans[0].item_id
-
-            ids = _store_listings(session, hunt_id, listings, seen)
-            result = results[hunt_id]
-            result.found += len(listings)
-            result.new_ids.extend(ids)
-            result.term_records.append(
-                TermRecord(term=term, listing_ids=ids, seconds=seconds)
-            )
-            if ids:
-                eval_queue.submit(ids)
-            progress.advance(platform, len(listings), len(ids))
-            return len(ids)
-
-        scraper = scraper_cls(timeout=cfg.request_timeout_seconds)
-        scraper.search_multiple([term for _, term in ordered], on_term=on_term)
-    except Exception as e:
-        logger.error(f"Scraping {platform} failed: {e}")
-        for result in results.values():
-            result.error = str(e)[:500]
-    finally:
-        elapsed = round(time.monotonic() - started, 1)
-        for result in results.values():
-            result.seconds = elapsed
-        progress.finish_platform(platform)
-        session.close()
-
-    return results
-
-
-def _scrape_property(platform: str, plans: list[HuntPlan], cfg) -> dict[int, PlatformResult]:
-    """Run one real-estate source for every property hunt that uses it."""
-    from dealcourier.realestate import scrape as property_scrape
-
-    results = {
-        p.item_id: PlatformResult(
-            platform=platform,
-            terms_available=len((p.criteria or {}).get("areas") or []),
-        )
-        for p in plans
-    }
-    started = time.monotonic()
-    session = get_session()
-    try:
-        seen = set(
-            session.execute(
-                select(Listing.platform_id).where(Listing.platform == platform)
-            ).scalars().all()
-        )
-        progress.start_platform(platform, sum(r.terms_available for r in results.values()))
-
-        def on_area(found: int, ids: list[int]) -> None:
-            if ids:
-                eval_queue.submit(ids)
-            progress.advance(platform, found, len(ids))
-
-        property_scrape.scrape_platform(platform, plans, results, session, seen, on_area)
-        if platform == "flatfox":
-            released = property_scrape.release_priority(session)
-            if released:
-                eval_queue.submit(released)
-    except Exception as e:
-        logger.error(f"Property scrape on {platform} failed: {e}")
-        for result in results.values():
-            result.error = str(e)[:500]
-    finally:
-        elapsed = round(time.monotonic() - started, 1)
-        for result in results.values():
-            result.seconds = elapsed
-        progress.finish_platform(platform)
-        session.close()
-    return results
-
-
-def _scrape_platform(platform: str, plans: list[HuntPlan], cfg) -> dict[int, PlatformResult]:
-    """One worker per platform, whatever kinds of hunt use it.
-
-    tutti serves both goods and property hunts. Running them in one worker,
-    one after the other, keeps a single request stream against the site, which
-    is what its delay protects.
-    """
-    goods = [p for p in plans if p.kind != "property"]
-    homes = [p for p in plans if p.kind == "property"]
-    results: dict[int, PlatformResult] = {}
-    if goods:
-        results.update(_scrape_marketplace(platform, goods, cfg))
-    if homes:
-        results.update(_scrape_property(platform, homes, cfg))
-    return results
-
-
-def _scrape_all(session, plans: list[HuntPlan], cfg) -> dict[int, list[PlatformResult]]:
-    """Run every marketplace, each shared by the hunts that use it."""
-    by_platform: dict[str, list[HuntPlan]] = {}
-    for plan in plans:
-        for platform in plan.platforms:
-            by_platform.setdefault(platform, []).append(plan)
-
-    collected: dict[int, list[PlatformResult]] = {p.item_id: [] for p in plans}
-
-    def merge(results: dict[int, PlatformResult]) -> None:
-        for item_id, result in results.items():
-            collected[item_id].append(result)
-
-    platforms = sorted(by_platform)
-    if getattr(cfg, "parallel_platforms", True) and len(platforms) > 1:
-        with ThreadPoolExecutor(
-            max_workers=len(platforms), thread_name_prefix="scrape"
-        ) as pool:
-            for results in pool.map(
-                lambda p: _scrape_platform(p, by_platform[p], cfg), platforms
-            ):
-                merge(results)
-    else:
-        for platform in platforms:
-            merge(_scrape_platform(platform, by_platform[platform], cfg))
-
-    for plan in plans:
-        found = sum(r.found for r in collected[plan.item_id])
-        new = sum(len(r.new_ids) for r in collected[plan.item_id])
-        logger.info(f"'{plan.name}': {found} found, {new} new")
-    return collected
-
-
-def _record_platform_stats(
-    session, run: ScrapeRun, results: list[PlatformResult]
-) -> None:
-    """Store what each marketplace contributed to this run.
-
-    `ScrapeRun`'s own counters are sums, which hide the thing worth seeing: a
-    run finding 400 listings reads very differently if 390 came from one
-    marketplace at a 0.1% hit rate.
-    """
-    ids = [i for r in results for i in r.new_ids]
-    verdicts: dict[int, tuple] = {}
-    for chunk in (ids[i:i + 500] for i in range(0, len(ids), 500)):
-        rows = session.execute(
-            select(Listing.id, Listing.is_relevant, Listing.passed_filters)
-            .where(Listing.id.in_(chunk))
-        ).all()
-        verdicts.update({row[0]: (row[1], row[2]) for row in rows})
-
-    for result in results:
-        outcomes = [verdicts.get(i, (None, None)) for i in result.new_ids]
-        session.add(ScrapeRunPlatform(
-            scrape_run_id=run.id,
-            platform=result.platform,
-            terms_queried=result.terms_queried,
-            terms_available=result.terms_available,
-            listings_found=result.found,
-            listings_new=len(result.new_ids),
-            listings_relevant=sum(1 for rel, _ in outcomes if rel is True),
-            listings_passed=sum(1 for _, ok in outcomes if ok is True),
-            seconds=result.seconds,
-            error_message=result.error,
-        ))
-    session.commit()
-
-
-def _record_term_observations(
-    session, search_item_id: int, results: list[PlatformResult]
-) -> None:
-    """Fold this run's outcome into each queried term's score.
-
-    Called only after the evaluation queue has drained, because the reward is
-    relevance and relevance isn't known until the model has answered. Terms that
-    found nothing are recorded too -- a term going quiet is exactly the signal
-    that should demote it.
-    """
-    all_ids = [i for r in results for i in r.new_ids]
-    relevance: dict[int, bool | None] = {}
-    for chunk in (all_ids[i:i + 500] for i in range(0, len(all_ids), 500)):
-        rows = session.execute(
-            select(Listing.id, Listing.is_relevant).where(Listing.id.in_(chunk))
-        ).all()
-        relevance.update({row[0]: row[1] for row in rows})
-
-    for result in results:
-        for record in result.term_records:
-            verdicts = [relevance.get(i) for i in record.listing_ids]
-            term_scoring.record_observation(
-                session,
-                search_item_id=search_item_id,
-                platform=result.platform,
-                term=record.term,
-                commits=len(record.listing_ids),
-                relevant=sum(1 for v in verdicts if v is True),
-                # Prefiltered listings never reach the model and leave
-                # is_relevant NULL; they say nothing about the term.
-                evaluated=sum(1 for v in verdicts if v is not None),
-                query_seconds=record.seconds,
-            )
-    session.commit()
-
-
-def regenerate_all_terms() -> None:
-    """Grow every enabled item's term pool. No longer scheduled — the pool is
-    stable by design, and terms are added on demand via the UI. Kept for manual
-    invocation."""
-    session = get_session()
-    try:
-        items = session.execute(
-            select(SearchItem).where(SearchItem.enabled == True)
-        ).scalars().all()
-
-        for item in items:
-            logger.info(f"Regenerating terms for '{item.name}'")
-            generate_search_terms(item, merge=True)
-
-    except Exception as e:
-        logger.error(f"Term regeneration failed: {e}")
-    finally:
-        session.close()
+    return {"paused": _paused, "queued_evaluations": pipeline.pending(),
+            "connectors": [w.status() for w in _workers.values()]}

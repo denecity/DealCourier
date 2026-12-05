@@ -1,309 +1,355 @@
-"""Scheduler lifecycle: does it actually run, and can you steer it.
+"""The scheduler (v3 stage 4): one thread per connector, adaptive pacing,
+fair share per hunt, the action log and its daily rollups.
 
-The headline test here is `test_the_schedule_actually_fires_after_start`. The
-job used to be created with `next_run_time=None`, which in APScheduler means
-"paused", not "skip the first fire" — so after every restart nothing ran until
-something called reschedule_job. Setting the interval from the UI did exactly
-that, which is why the schedule appeared to depend on poking it after a restart,
-and why it looked like the interval couldn't be changed.
+Workers are driven step by step here, without their threads, so every test
+is deterministic. Evaluation is not run: `queued` collects what intake hands
+to the evaluation queue, and verdicts are written with conftest.judge.
 """
 
-import time
-from unittest.mock import patch
+import random
+from datetime import timedelta
 
 import pytest
+from conftest import fake_connectors, fake_listing, hunt_items, judge
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from dealcourier import settings as app_settings
+from dealcourier import users
+from dealcourier.config import set_config_value
 from dealcourier.db.engine import get_session
-from dealcourier.db.models import ScrapeRun, SearchItem
+from dealcourier.db.models import ActionLog, ActionRollup, SearchItem, SearchTermStat
+from dealcourier.scheduler import runner
 from dealcourier.timeutil import utc_now
 
 
+def make_hunts(*names, platforms=("tutti",), owner_id=None) -> list[int]:
+    session = get_session()
+    try:
+        items = [SearchItem(name=n, enabled=True, platforms=list(platforms), owner_id=owner_id,
+                            created_at=utc_now(), updated_at=utc_now()) for n in names]
+        session.add_all(items)
+        session.commit()
+        return [i.id for i in items]
+    finally:
+        session.close()
+
+
+def per_term(counts: dict):
+    """A fake search: `counts` maps term -> how many listings it finds."""
+    def _search(self, term):
+        return [fake_listing(self.platform, f"{self.platform}-{term}-{i}", f"{term} {i}", 100,
+                             f"https://example.test/{self.platform}/{term}/{i}", postcode="8001")
+                for i in range(counts.get(term, 0))]
+    return _search
+
+
+def make_worker(search, name="tutti") -> runner.Worker:
+    return runner.Worker(name, fake_connectors(search, names=(name,))[name])
+
+
 @pytest.fixture()
-def scheduler(db):
-    """A started scheduler with the scrape cycle stubbed out."""
-    import dealcourier.scheduler.runner as runner
-
-    fired = []
-    with patch.object(runner, "run_scrape_cycle", lambda: fired.append(utc_now())):
-        runner.start_scheduler()
-        try:
-            yield runner, fired
-        finally:
-            runner.stop_scheduler()
-            runner._scheduler = None
+def queued(db, monkeypatch):
+    pairs = []
+    monkeypatch.setattr("dealcourier.pipeline.submit", pairs.extend)
+    return pairs
 
 
-def test_the_schedule_actually_fires_after_start(db):
-    """A fresh scheduler must run on its own. It did not: the job was created
-    paused, so a restart silently stopped all scraping until someone touched
-    the interval."""
-    import dealcourier.scheduler.runner as runner
-
-    fired = []
-    with patch.object(runner, "run_scrape_cycle", lambda: fired.append(1)):
-        runner.start_scheduler()
-        try:
-            # Compress the interval; the point is that it fires unprompted.
-            runner.get_scheduler().reschedule_job(
-                "scrape_cycle", trigger="interval", seconds=1)
-            time.sleep(2.5)
-        finally:
-            runner.stop_scheduler()
-            runner._scheduler = None
-
-    assert fired, "the scrape job never fired — is it paused again?"
+@pytest.fixture()
+def pools(monkeypatch):
+    """hunt id -> term pool, in place of the AI-generated one."""
+    by_hunt = {}
+    monkeypatch.setattr(runner, "get_term_pool", lambda hunt: list(by_hunt.get(hunt.id, ["widget"])))
+    return by_hunt
 
 
-def test_the_first_run_is_not_immediate(scheduler):
-    """The original intent behind next_run_time=None: booting the app should
-    not kick off a 30-minute ricardo scrape straight away."""
-    runner, fired = scheduler
-    time.sleep(0.5)
-    assert fired == []
-    job = runner.get_scheduler().get_job("scrape_cycle")
-    assert job.next_run_time is not None
-
-
-def test_the_interval_can_be_changed_repeatedly(scheduler):
-    """The reported symptom. Each change must stick and be readable back."""
-    runner, _ = scheduler
-    for minutes in (30, 45, 15, 90):
-        assert runner.update_scrape_interval(minutes) == minutes
-        assert runner.current_interval_minutes() == minutes
-
-
-def test_the_reported_interval_comes_from_the_live_trigger(scheduler):
-    """The persisted setting and the running scheduler disagreed for half a day
-    once, and the UI had no way to tell. Status reads the trigger."""
-    from dealcourier import settings as app_settings
-
-    runner, _ = scheduler
-    runner.update_scrape_interval(45)
-    app_settings.set_scrape_interval(30)      # make them disagree on purpose
-
-    assert runner.get_scheduler_status()["interval_minutes"] == 45
-
-
-def test_a_rejected_interval_does_not_change_anything(scheduler):
-    runner, _ = scheduler
-    runner.update_scrape_interval(30)
-    with pytest.raises(ValueError):
-        runner.update_scrape_interval(0)
-    assert runner.current_interval_minutes() == 30
-
-
-def test_pausing_stops_the_schedule_and_is_reported(scheduler):
-    runner, fired = scheduler
-    runner.set_paused(True)
-
-    status = runner.get_scheduler_status()
-    assert status["paused"] is True
-    assert status["next_run"] is None
-
-    runner.get_scheduler().reschedule_job("scrape_cycle", trigger="interval", seconds=1)
-    runner.set_paused(True)      # reschedule un-pauses, so pause again
-    time.sleep(1.5)
-    assert fired == []
-
-
-def test_resuming_restores_the_schedule(scheduler):
-    runner, _ = scheduler
-    runner.set_paused(True)
-    runner.set_paused(False)
-
-    status = runner.get_scheduler_status()
-    assert status["paused"] is False
-    assert status["next_run"] is not None
-
-
-def test_a_paused_schedule_survives_a_restart(db):
-    """A pause that silently lifted on reboot would be worse than no pause."""
-    import dealcourier.scheduler.runner as runner
-
-    with patch.object(runner, "run_scrape_cycle", lambda: None):
-        runner.start_scheduler()
-        runner.set_paused(True)
-        runner.stop_scheduler()
-        runner._scheduler = None
-
-        runner.start_scheduler()
-        try:
-            assert runner.get_scheduler_status()["paused"] is True
-        finally:
-            runner.stop_scheduler()
-            runner._scheduler = None
-
-
-# ─── Stale runs ───────────────────────────────────────────────────────────
-
-def test_runs_left_running_by_a_dead_process_are_closed(db):
-    """Nothing else ever clears them: the row is only finalised at the end of
-    the cycle, so a crash during a 30-minute scrape strands it as `running`
-    forever, at the top of the table and counted as in-flight."""
-    from dealcourier.scheduler.runner import reap_stale_runs
-
+def actions(**where) -> list[ActionLog]:
     session = get_session()
     try:
-        item = SearchItem(name="x", created_at=utc_now(), updated_at=utc_now())
-        session.add(item)
-        session.commit()
-        session.add(ScrapeRun(search_item_id=item.id, status="running",
-                              started_at=utc_now()))
-        session.add(ScrapeRun(search_item_id=item.id, status="completed",
-                              started_at=utc_now(), finished_at=utc_now()))
-        session.commit()
+        return session.scalars(select(ActionLog).filter_by(**where).order_by(ActionLog.id)).all()
     finally:
         session.close()
 
-    assert reap_stale_runs() == 1
 
+# ─── One query ──────────────────────────────────────────────────────
+
+def test_a_query_is_stored_queued_logged_and_attributed(queued, pools):
+    hunt, = make_hunts("Lamps")
+    entry = make_worker(per_term({"widget": 3})).step()
+
+    assert (entry["found"], entry["new"], entry["result"]) == (3, 3, "ok")
+    logged, = actions()
+    assert (logged.connector, logged.hunt_id, logged.action, logged.query) == ("tutti", hunt, "text", "widget")
+    assert [i.search_term for i in hunt_items(hunt)] == ["widget"] * 3
+    assert len(queued) == 3
+
+
+def test_a_repeat_query_finds_nothing_new(queued, pools):
+    make_hunts("Lamps")
+    worker = make_worker(per_term({"widget": 3}))
+    worker.step()
+    assert worker.step()["new"] == 0
+
+
+def test_terms_are_scored_on_relevance_once_judged(queued, pools):
+    """The reward is relevance, which is only known once the model has
+    answered; a term that found nothing is scored straight away."""
+    hunt, = make_hunts("Lamps")
+    pools[hunt] = ["good", "empty"]
+    worker = make_worker(per_term({"good": 3}))
+    worker.step()
+    worker.step()
+    worker.settle()
     session = get_session()
-    try:
-        statuses = sorted(
-            r.status for r in session.execute(select(ScrapeRun)).scalars()
-        )
-        interrupted = session.execute(
-            select(ScrapeRun).where(ScrapeRun.status == "interrupted")
-        ).scalar_one()
-    finally:
-        session.close()
+    stats = lambda: {s.term: s for s in session.scalars(select(SearchTermStat))}
+    assert set(stats()) == {"empty"}            # "good" is still being judged
 
-    assert statuses == ["completed", "interrupted"]
-    assert interrupted.finished_at is not None
-    assert "stopped mid-run" in interrupted.error_message
+    for i, item in enumerate(hunt_items(hunt)):
+        judge(hunt, item.id, False, is_relevant=i < 2)
+    worker.settle()
+    session.commit()
+    good = stats()["good"]
+    assert (good.total_commits, good.total_relevant, good.total_evaluated) == (3, 2, 3)
+    assert stats()["empty"].total_commits == 0
+    session.close()
 
 
-def test_reaping_is_safe_when_nothing_is_stale(db):
-    from dealcourier.scheduler.runner import reap_stale_runs
-    assert reap_stale_runs() == 0
+def test_a_term_in_flight_is_not_picked_again(queued, pools):
+    hunt, = make_hunts("Lamps")
+    pools[hunt] = ["a", "b"]
+    worker = make_worker(per_term({"a": 1, "b": 1}))
+    assert {worker.step()["query"], worker.step()["query"]} == {"a", "b"}
 
 
-# ─── Settings persistence ─────────────────────────────────────────────────
-
-def test_a_failed_setting_write_is_not_swallowed(db):
-    """It used to log and return, so a write lost to SQLite contention looked
-    exactly like a successful one all the way up to the API."""
-    from dealcourier import settings as app_settings
-
-    with patch("dealcourier.settings.get_session", side_effect=RuntimeError("locked")):
-        with pytest.raises(RuntimeError):
-            app_settings.set_scrape_interval(42)
+def test_a_listing_two_hunts_find_appears_in_both(queued, pools):
+    a, b = make_hunts("A", "B")
+    worker = make_worker(per_term({"widget": 1}))
+    worker.step()
+    worker.step()
+    assert len(hunt_items(a)) == len(hunt_items(b)) == 1
+    assert hunt_items(a)[0].id == hunt_items(b)[0].id
 
 
-# ─── Timezone ─────────────────────────────────────────────────────────────
-
-def test_the_first_run_is_scheduled_ahead_not_behind(db):
-    """APScheduler reads a naive datetime as local time, so the project's
-    naive-UTC utc_now() lands hours in the PAST east of Greenwich and the
-    "delayed" first run fires instantly. Caught exactly that way."""
-    import dealcourier.scheduler.runner as runner
-    from datetime import datetime
-
-    with patch.object(runner, "run_scrape_cycle", lambda: None):
-        runner.start_scheduler()
-        try:
-            job = runner.get_scheduler().get_job("scrape_cycle")
-            assert job.next_run_time > datetime.now(job.next_run_time.tzinfo)
-        finally:
-            runner.stop_scheduler()
-            runner._scheduler = None
+def test_only_hunts_using_the_connector_are_served(queued, pools):
+    make_hunts("Elsewhere", platforms=("ricardo",))
+    assert make_worker(per_term({"widget": 1})).step() is None
 
 
-def test_the_countdown_is_positive_and_close_to_the_interval(db):
-    import dealcourier.scheduler.runner as runner
+# ─── Fair share ─────────────────────────────────────────────────────
 
-    with patch.object(runner, "run_scrape_cycle", lambda: None):
-        runner.start_scheduler()
-        try:
-            runner.update_scrape_interval(30)
-            seconds = runner.get_scheduler_status()["next_run_in_seconds"]
-        finally:
-            runner.stop_scheduler()
-            runner._scheduler = None
-
-    # A negative or absurd countdown is how the timezone bug shows in the UI.
-    assert 0 < seconds <= 30 * 60
+def test_hunts_share_a_connector_evenly(queued, pools):
+    ids = make_hunts("A", "B", "C")
+    worker = make_worker(per_term({}))
+    for _ in range(30):
+        worker.step()
+    assert [len(actions(hunt_id=h)) for h in ids] == [10, 10, 10]
 
 
-# ─── Live progress ────────────────────────────────────────────────────────
-
-def test_progress_is_empty_when_nothing_is_running():
-    from dealcourier.scheduler import progress
-    progress.finish_cycle()
-    assert progress.snapshot() is None
-
-
-def test_progress_weights_platforms_by_term_count():
-    """Averaging the platforms' percentages would call it half done when tutti
-    has finished its 61 terms and ricardo is 5 into 37 -- but ricardo is where
-    all the remaining wall-clock is."""
-    from dealcourier.scheduler import progress
-
-    progress.start_cycle(["Portable AC units"])
-    progress.start_platform("tutti", 61)
-    progress.start_platform("ricardo", 37)
-    for _ in range(61):
-        progress.advance("tutti", found=3, new=1)
-    progress.finish_platform("tutti")
-    for _ in range(5):
-        progress.advance("ricardo", found=2, new=0)
-
-    snap = progress.snapshot()
-    try:
-        assert snap["terms_done"] == 66 and snap["terms_total"] == 98
-        assert snap["fraction"] == pytest.approx(66 / 98, abs=1e-3)
-        assert snap["found"] == 61 * 3 + 5 * 2
-        assert snap["new"] == 61
-        by_platform = {p["platform"]: p for p in snap["platforms"]}
-        assert by_platform["tutti"]["finished"] is True
-        assert by_platform["ricardo"]["finished"] is False
-    finally:
-        progress.finish_cycle()
+def test_a_new_hunt_joins_at_par(queued, pools):
+    """Not at zero: a fresh hunt would otherwise have the connector to itself
+    until it had caught up with hours of the others' queries."""
+    make_hunts("A", "B")
+    worker = make_worker(per_term({}))
+    for _ in range(20):
+        worker.step()
+    new, = make_hunts("C")
+    for _ in range(9):
+        worker.step()
+    assert 2 <= len(actions(hunt_id=new)) <= 4
 
 
-def test_progress_survives_updates_for_an_unknown_platform():
-    """The runner can report a term after the run was cleared -- a late thread
-    must not raise into the scrape loop."""
-    from dealcourier.scheduler import progress
-
-    progress.finish_cycle()
-    progress.advance("tutti", 1, 1)         # no active run
-    progress.finish_platform("tutti")
-
-    progress.start_cycle(["x"])
-    try:
-        progress.advance("never-started", 1, 1)
-        assert progress.snapshot()["terms_total"] == 0
-    finally:
-        progress.finish_cycle()
+def test_run_now_serves_that_hunt_first(queued, pools):
+    a, b = make_hunts("A", "B")
+    worker = make_worker(per_term({}))
+    worker.step()                       # A goes first...
+    worker.priority.append(a)           # ...but asked for, it goes again
+    assert worker.step()["hunt_id"] == a
 
 
-def test_progress_is_cleared_between_cycles():
-    """A finished cycle must not leave its marketplace bars on screen for the
-    next one."""
-    from dealcourier.scheduler import progress
+# ─── Pacing ─────────────────────────────────────────────────────────
 
-    progress.start_cycle(["first"])
-    progress.start_platform("tutti", 10)
-    progress.advance("tutti", 1, 1)
-    progress.start_cycle(["second"])
-    try:
-        snap = progress.snapshot()
-        assert snap["hunts"] == ["second"]
-        assert snap["platforms"] == []
-    finally:
-        progress.finish_cycle()
+def test_the_gap_follows_the_yield():
+    assert runner.next_gap(10, 2, new=3) == pytest.approx(7)
+    assert runner.next_gap(10, 2, new=0) == pytest.approx(12.5)
+    assert runner.next_gap(10, 2, error="transient") == 20
+    assert runner.next_gap(10, 2, error="blocked") == 40
+    assert runner.next_gap(2.5, 2, new=1) == 2           # the floor
+    assert runner.next_gap(280, 2, new=0) == runner.CEILING
 
 
-def test_progress_names_every_hunt_in_flight():
-    """Marketplace workers are shared, so several hunts run at once and there
-    is no single "current" one to name."""
-    from dealcourier.scheduler import progress
+def test_blocked_three_times_trips_the_breaker(queued, pools):
+    make_hunts("A")
 
-    progress.start_cycle(["Portable AC units", "Sewing machines"])
-    try:
-        snap = progress.snapshot()
-        assert snap["hunts"] == ["Portable AC units", "Sewing machines"]
-    finally:
-        progress.finish_cycle()
+    def blocked(self, term):
+        self._fail("blocked", "403")
+        return []
+
+    worker = make_worker(blocked)
+    for _ in range(3):
+        worker.step()
+    assert worker.next_at - runner.clock() > runner.CEILING * 10
+    assert worker.status()["state"] == "breaker"
+    assert {a.error_class for a in actions()} == {"blocked"}
+
+
+def test_the_hourly_cap_holds(queued, pools):
+    make_hunts("A")
+    worker = make_worker(per_term({}))
+    worker.cls.max_per_hour = 2
+    worker.step()
+    worker.step()
+    worker.next_at = 0
+    assert worker.wait() > 3500
+
+
+def test_pause_stops_queries_and_run_now_overrides_it(queued, pools, monkeypatch):
+    make_hunts("A")
+    worker = make_worker(per_term({}))
+    worker.next_at = 0
+    monkeypatch.setattr(runner, "_paused", True)
+    assert worker.wait() == 30
+    worker.forced = True
+    assert worker.wait() == 0
+    # A connector switched off stays off, even when asked to run.
+    app_settings.set_enabled_shops(["ricardo"])
+    assert worker.wait() == 30 and worker.status()["state"] == "off"
+
+
+def test_a_day_of_pacing_stays_in_bounds_and_fair(queued, pools, monkeypatch):
+    """The stage's done-criterion, replayed on a simulated clock: every gap
+    between the connector's floor and the five-minute ceiling (the breaker
+    aside), and every hunt within ±20 % of an even share."""
+    ids = make_hunts("A", "B", "C")
+    now = [0.0]
+    monkeypatch.setattr(runner, "clock", lambda: now[0])
+    rng = random.Random(4)
+    served = {h: 0 for h in ids}
+
+    def act(self, hunt, query, label, decay):
+        served[hunt.id] += 1
+        error = "transient" if rng.random() < 0.03 else None
+        return 5, (0 if error or rng.random() > 0.3 else rng.randint(1, 4)), error, rng.uniform(0.3, 1.5), None
+
+    monkeypatch.setattr(runner.Worker, "act", act)
+    monkeypatch.setattr(runner.Worker, "log", lambda self, *a: None)
+    worker = make_worker(per_term({}))
+    worker.next_at = 0
+    while now[0] < 24 * 3600:
+        wait = worker.wait()
+        if wait > 0:
+            now[0] += wait
+            continue
+        worker.step()
+        gap = worker.next_at - now[0]
+        assert worker.floor - 1e-6 <= gap <= runner.CEILING + 1e-6, gap
+        assert gap >= worker.cls.min_gap - 1e-6
+    mean = sum(served.values()) / len(served)
+    assert all(abs(n - mean) <= 0.2 * mean for n in served.values()), served
+    assert sum(served.values()) <= 24 * worker.cls.max_per_hour
+
+
+# ─── Action log ─────────────────────────────────────────────────────
+
+def test_complete_days_roll_up_once_and_old_rows_go(db):
+    now = utc_now()
+    session = get_session()
+    for at, connector, new in [(now - timedelta(days=40), "tutti", 1), (now - timedelta(days=2), "tutti", 2),
+                               (now - timedelta(days=2), "tutti", 3), (now, "tutti", 4)]:
+        session.add(ActionLog(at=at, connector=connector, hunt_id=1, action="text", query="x",
+                              result="ok", found=5, new=new))
+    session.commit()
+    session.close()
+
+    assert runner.roll_up() == 2
+    assert runner.roll_up() == 0
+    session = get_session()
+    rollups = {r.day: r for r in session.scalars(select(ActionRollup))}
+    two_days = (now - timedelta(days=2)).date().isoformat()
+    assert rollups[two_days].actions == 2 and rollups[two_days].new == 5
+    assert len(rollups) == 2
+    assert [a.new for a in session.scalars(select(ActionLog).order_by(ActionLog.at))] == [2, 3, 4]
+    session.close()
+
+
+def test_users_see_only_their_own_hunts_actions(db, per_user):
+    from dealcourier.web.auth import current_user_id
+    from dealcourier.web.routers import scheduler
+
+    set_config_value("allowed_emails", "a@example.org, b@example.org")
+    session = get_session()
+    users.sync(session)
+    a, b = (users.user_id_for_email(session, e) for e in ("a@example.org", "b@example.org"))
+    session.close()
+    mine, = make_hunts("A's", owner_id=a)
+    theirs, = make_hunts("B's", owner_id=b)
+    session = get_session()
+    for hunt in (mine, theirs, None):
+        session.add(ActionLog(connector="tutti", hunt_id=hunt, action="text", query=f"q{hunt}", result="ok"))
+    session.commit()
+    session.close()
+
+    app = FastAPI()
+    app.include_router(scheduler.router, prefix="/api")
+    app.dependency_overrides[current_user_id] = lambda: b
+    seen = TestClient(app).get("/api/actions").json()["actions"]
+    assert [x["hunt"] for x in seen] == ["B's"]
+    assert TestClient(app).post(f"/api/scheduler/hunts/{mine}/run").status_code == 404
+    app.dependency_overrides[current_user_id] = lambda: a          # the admin sees everything
+    assert len(TestClient(app).get("/api/actions").json()["actions"]) == 3
+
+
+def test_a_run_opens_onto_its_listings_and_its_log(queued, pools, tmp_path, monkeypatch):
+    """A run keeps the listings it brought in, so its details show what each
+    hunt made of them; the admin also gets the run's own log lines: its
+    connector thread during the run, and later lines naming its listings."""
+    from datetime import timezone
+
+    from dealcourier.web.auth import current_user_id
+    from dealcourier.web.routers import scheduler
+
+    hunt, = make_hunts("Lamps")
+    make_worker(per_term({"widget": 2})).step()
+    logged, = actions()
+    first, second = (i for _, i in logged.listings)
+    assert logged.listings == [[hunt, first], [hunt, second]]
+    judge(hunt, first, True, rank=72.0)
+
+    def at(delta):  # the log file's local time
+        t = (logged.at + timedelta(seconds=delta)).replace(tzinfo=timezone.utc).astimezone()
+        return t.strftime("%Y-%m-%d %H:%M:%S")
+
+    log = tmp_path / "run.log"
+    log.write_text("\n".join([
+        f"{at(-60)} | INFO    | conn-tutti     | dealcourier.scheduler | an earlier run",
+        f"{at(0)} | INFO    | conn-tutti     | dealcourier.scheduler | tutti 2 found, 2 new",
+        f"{at(0)} | INFO    | conn-ricardo   | dealcourier.scheduler | another connector",
+        f"{at(30)} | INFO    | pipeline-1     | dealcourier.pipeline.ai | Judged listing {first} 'widget 0'",
+        f"{at(30)} | INFO    | pipeline-1     | dealcourier.pipeline.ai | Judged listing 99999 'other'",
+    ]) + "\n", encoding="utf-8")
+    set_config_value("log_file", str(log))
+
+    app = FastAPI()
+    app.include_router(scheduler.router, prefix="/api")
+    app.dependency_overrides[current_user_id] = lambda: users.admin_id(get_session())
+    assert TestClient(app).get("/api/actions").json()["actions"][0]["id"] == logged.id
+    run = TestClient(app).get(f"/api/actions/{logged.id}").json()
+    assert [(l["id"], l["state"], l["rank"], l["hunt"]) for l in run["listings"]] == [
+        (first, "passed", 72.0, "Lamps"), (second, "new", None, "Lamps")]
+    assert [e["message"] for e in run["log"]] == ["tutti 2 found, 2 new", f"Judged listing {first} 'widget 0'"]
+
+
+# ─── Pipeline worker pool ────────────────────────────────────────────
+
+def test_pool_takes_hunts_in_turn_and_cheap_phases_first(monkeypatch):
+    """§6: hunts round-robin, and every queued cheap phase before any AI
+    phase, so a burst from one hunt cannot starve another."""
+    from dealcourier import pipeline
+
+    monkeypatch.setattr(pipeline, "_queues", ({}, {}))
+    pipeline.submit([(1, 10), (1, 11), (1, 12), (2, 20)])
+    pipeline.submit([(3, 30)], phase=1, ms=5)
+    pipeline.submit([(2, 21)])
+    taken = [pipeline._take()[:3] for _ in range(6)]
+    assert taken == [(0, 1, 10), (0, 2, 20), (0, 1, 11), (0, 2, 21), (0, 1, 12), (1, 3, 30)]
+    assert pipeline.pending() == 0

@@ -33,7 +33,7 @@ _jobs: dict[str, dict] = {}
 
 
 def start(request: str, persist: Callable[[dict], dict],
-          draft: Callable[[str], dict | None]) -> dict:
+          draft: Callable[[str], dict | None], owner_id: int | None = None) -> dict:
     """Kick off a draft-and-create job and return its initial snapshot.
 
     `draft` produces the field dict and `persist` turns it into a real hunt;
@@ -42,6 +42,7 @@ def start(request: str, persist: Callable[[dict], dict],
     job_id = uuid.uuid4().hex[:12]
     job = {
         "id": job_id,
+        "owner_id": owner_id,
         "request": request,
         "status": "running",
         "started_at": utc_now(),
@@ -94,16 +95,23 @@ def _finish(job_id: str, item: dict | None = None, error: str | None = None) -> 
         job["finished_at"] = utc_now()
 
 
-def all_jobs() -> list[dict]:
-    """Every job worth showing, oldest first."""
+def all_jobs(owner_id: int | None = None) -> list[dict]:
+    """This user's jobs worth showing (everyone's, with hunts shared), oldest first."""
+    from dealcourier.users import SHARED
+
     with _lock:
         _prune()
-        jobs = sorted(_jobs.values(), key=lambda j: j["started_at"])
+        jobs = sorted((j for j in _jobs.values() if SHARED or j["owner_id"] == owner_id),
+                      key=lambda j: j["started_at"])
         return [_public(j) for j in jobs]
 
 
-def dismiss(job_id: str) -> bool:
+def dismiss(job_id: str, owner_id: int | None = None) -> bool:
+    from dealcourier.users import SHARED
+
     with _lock:
+        if job_id not in _jobs or (not SHARED and _jobs[job_id].get("owner_id") != owner_id):
+            return False
         return _jobs.pop(job_id, None) is not None
 
 

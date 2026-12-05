@@ -82,7 +82,7 @@ class ColourFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         ts = self.formatTime(record, DATE_FORMAT)
         level = record.levelname
-        # "dealcourier.scrapers.ricardo" -> "scrapers.ricardo"
+        # "dealcourier.connectors.ricardo" -> "connectors.ricardo"
         name = record.name
         if name.startswith("dealcourier."):
             name = name[len("dealcourier."):]
@@ -179,7 +179,7 @@ def setup_logging(log_file: str = "logs/dealcourier.log", level: str | int = log
     root.addHandler(console_handler)
 
     # Quiet noisy libraries regardless of our own level
-    for noisy in ("httpx", "httpcore", "apscheduler", "uvicorn.access"):
+    for noisy in ("httpx", "httpcore", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     logging.getLogger("dealcourier").debug(

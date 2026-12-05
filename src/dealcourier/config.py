@@ -3,7 +3,7 @@
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -15,13 +15,14 @@ logger = logging.getLogger("dealcourier.config")
 # non-empty one wins. The Prompts tab edits the first key of each chain, so
 # this has to stay in sync with DEFAULT_PROMPTS.
 PROMPT_MODEL_CHAINS = {
-    "listing_evaluation": ("default_model",),
+    # A hunt's own model and vision model come first (pipeline/config.models).
+    "listing_extract": ("default_model",),
+    "listing_judge": ("default_model",),
     "search_generation": ("terms_model", "default_model"),
-    "search_item_generation": ("search_item_model", "terms_model", "default_model"),
-    "property_evaluation": ("default_model",),
+    "hunt_drafting": ("search_item_model", "terms_model", "default_model"),
     # No fallback: the evaluation model usually cannot see, and silently
     # sending photos to it would fail on every listing.
-    "property_image_analysis": ("vision_model",),
+    "photo_markers": ("vision_model",),
 }
 
 
@@ -63,17 +64,12 @@ class Config:
     #   DeepSeek:    base_url = "https://api.deepseek.com/v1"
     api_key: str = ""
     base_url: str = "https://openrouter.ai/api/v1"
-    discord_webhook_url: str = ""
 
     # ─── UI ──────────────────────────────────────
     # Dashboard colour theme. Set from the picker in the top-right of the web
     # UI, which writes the choice back here so it follows you across browsers
     # and machines rather than living in one browser's localStorage.
     theme: str = "dark"
-
-    # Distances are measured from here. Any Swiss 4-digit PLZ; defaults to
-    # Zurich HB. An unknown code falls back to Zurich with a warning.
-    home_postcode: str = "8001"
 
     # ─── Server ──────────────────────────────────────
     host: str = "127.0.0.1"
@@ -103,16 +99,8 @@ class Config:
     allow_local_without_login: bool = True
 
     # ─── Remote MCP endpoint ──────────────────────────────────────
-    # Serves the hunt-management tools over HTTP so Claude can reach them as a
-    # connector, mounted at /mcp/<mcp_secret> inside this same app (and so
-    # through whatever tunnel already publishes the dashboard).
-    #
-    # The secret IS the authentication: there is nothing else in front of it,
-    # so an empty value means the endpoint is not mounted at all. That is the
-    # default, because this endpoint can create and edit hunts and the rest of
-    # the app has no auth of its own. Generate one with
-    #   python -m dealcourier.mcp_server --new-secret
-    mcp_secret: str = ""
+    # Serves the hunt-management tools over HTTP at /mcp/<token>, one token
+    # per user, issued from the user badge in the dashboard.
     # Host headers the MCP endpoint will answer to, comma-separated. The SDK
     # rejects unknown ones as DNS-rebinding attempts, and a tunnel forwards the
     # public hostname, so the public name has to be listed here or every
@@ -123,7 +111,6 @@ class Config:
     log_level: str = "INFO"
 
     # ─── Scheduler ──────────────────────────────────────
-    scrape_interval_minutes: int = 60
     # Background threads that evaluate scraped listings while scraping
     # continues. More threads finish a batch sooner but issue more concurrent
     # AI requests -- raise only if your provider's rate limit allows it.
@@ -131,64 +118,58 @@ class Config:
 
     # ─── AI / Evaluation ──────────────────────────────────────
     # All calls go to the same OpenAI-compatible backend (api_key / base_url).
-    # `default_model` is used for the high-volume listing-evaluation pass.
+    # `default_model` judges listings for every hunt without its own model.
     # `terms_model` optionally routes the low-frequency search-term generation
     # to a different (e.g. smarter) model on the same backend.
-    # `search_item_model` routes the AI search-item generator (writes a whole
+    # `search_item_model` routes "Describe a hunt" (writes a whole hunt
     # config plus a long knowledge base, so it benefits most from a strong
     # model). Each falls back to the previous one when left empty:
     #   search_item_model -> terms_model -> default_model
     default_model: str = "deepseek-v4-flash"
     terms_model: str = "z-ai/glm-5.2"
     search_item_model: str = ""
+    # Vision-capable model on the same backend, for photo markers. No
+    # fallback: empty turns them off for every hunt without its own.
+    vision_model: str = ""
+    image_analysis_max_images: int = 6
 
     ai_max_tokens: int = 4096
     ai_request_timeout_seconds: int = 60
 
     # ─── Scraper: Global ──────────────────────────────────────
+    # Each connector paces itself between its own floor (`min_gap` on the
+    # connector class) and five minutes; see scheduler/runner.py.
     request_timeout_seconds: int = 30
-    # Scrape a search item's platforms concurrently. Wall-clock for a cycle
-    # becomes the slowest platform rather than the sum, which matters because
-    # ricardo's 30s delay makes it ~85% of a sequential run on its own.
-    parallel_platforms: bool = True
-    # Roughly how long one platform may spend querying one search item. The
-    # term pool is far larger than any run can use, so this decides how many
-    # terms get sampled: budget / (delay + measured request time). Terms are
-    # picked by measured effectiveness (see scheduler/term_scoring.py), so a
-    # tighter budget spends the time on the terms that actually find things.
-    # 0 = no budget, query the entire pool every run.
-    platform_time_budget_minutes: float = 20.0
-    # ─── Scraper: Tutti ──────────────────────────────────────
-    tutti_delay_seconds: float = 2.0
 
     # ─── Scraper: Ricardo ──────────────────────────────────────
     # Whether auctions and free listings are kept is decided per search item
     # (include_auctions / include_free), not globally. This bound only stops
     # auctions that end too soon to act on from being stored at all.
-    ricardo_delay_seconds: float = 30.0
     # Auctions ending further out than this are skipped. A lot closing in three
     # weeks is not something to act on now, and storing it means its price is a
     # current bid that will have moved by the time it matters.
     # 0 = keep auctions however far out they end.
     ricardo_auction_max_hours: float = 72.0
 
-    # ─── Scraper: Anibis ──────────────────────────────────────
-    anibis_delay_seconds: float = 2.0
+    # ─── Scraper: eBay ──────────────────────────────────────
+    # eBay forbids scraping; it is read through its official Browse API with an
+    # application keyset from developer.ebay.com (Production "App ID" and
+    # "Cert ID"). Empty = eBay is off. The marketplace sets which site's prices
+    # and currency are shown, and only items shipping to its country are kept.
+    ebay_client_id: str = ""
+    ebay_client_secret: str = ""
+    ebay_marketplace: str = "EBAY_CH"
 
-    # ─── Real estate ──────────────────────────────────────
-    # Property hunts (see docs/real-estate-spec.md). Flatfox is a public JSON
-    # API; RealAdvisor is a server-rendered aggregator page, so it gets the
-    # gentler pace.
-    flatfox_delay_seconds: float = 2.0
-    realadvisor_delay_seconds: float = 6.0
-    # Vision-capable model on the same backend, used to look at listing
-    # photos. Empty turns image analysis off everywhere, whatever a hunt says.
-    vision_model: str = ""
-    image_analysis_max_images: int = 6
+    # ─── Location ──────────────────────────────────────
     # Master switch for the location report (noise, transit class, commutes,
     # building register, amenities). All free federal / OSM services.
     geo_lookups_enabled: bool = True
     overpass_url: str = "https://overpass-api.de/api/interpreter"
+
+    # ─── Analytics ─────────────────────────────────────
+    # simulate_hunt with rerun="full" asks before making more model calls
+    # than this (the MCP tool then needs confirm_cost=true).
+    simulate_model_budget: int = 50
 
     # ─── Email alerts (Homegate, Comparis) ──────────────────────────────
     # Homegate and Comparis block automated access, but both send saved-search
@@ -199,14 +180,14 @@ class Config:
     mail_alert_user: str = ""
     mail_alert_password: str = ""
     mail_alert_imap_host: str = "imap.gmail.com"
-    # Alerts arrive within minutes of a listing going up; polling on the
-    # 30-minute scrape cycle would throw that head start away.
-    mail_alert_poll_minutes: int = 5
 
     # ─── Notifications ──────────────────────────────────────
-    # Master switch only. Everything that passes a hunt's filters is notified;
-    # per-hunt thresholds are the place to be selective.
-    discord_enabled: bool = True
+    # Alerts are web push to the devices each user turned them on for
+    # (Settings → Alerts), from the hunts they follow (Alert me, in a hunt's
+    # Settings); there is no switch here. This key signs every push
+    # (VAPID), as raw base64url. Generated and persisted on first use if empty.
+    # Changing it orphans every device until the app is next opened on it.
+    vapid_private_key: str = ""
 
 
 _config: Config | None = None
@@ -260,11 +241,11 @@ def load_config(config_path: str | None = None) -> Config:
     env_overrides = {
         "API_KEY": "api_key",
         "BASE_URL": "base_url",
-        "DISCORD_WEBHOOK_URL": "discord_webhook_url",
         "DEALCOURIER_HOST": "host",
         "DEALCOURIER_PORT": "port",
         "DEALCOURIER_DB": "database_path",
         "MAIL_ALERT_PASSWORD": "mail_alert_password",
+        "EBAY_CLIENT_SECRET": "ebay_client_secret",
     }
     for env_var, attr in env_overrides.items():
         env_val = os.environ.get(env_var)
@@ -303,11 +284,11 @@ def config_path() -> Path:
 # client. Kept here so the API layer can't forget.
 SECRET_KEYS = frozenset({
     "api_key",
-    "discord_webhook_url",
-    "mcp_secret",
+    "vapid_private_key",
     "google_client_secret",
     "session_secret",
     "mail_alert_password",
+    "ebay_client_secret",
 })
 
 

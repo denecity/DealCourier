@@ -1,0 +1,49 @@
+{
+  "href": "https://api.ebay.com/buy/browse/v1/item_summary/search?q=thinkpad&limit=50&sort=newlyListed",
+  "total": 3,
+  "limit": 50,
+  "offset": 0,
+  "itemSummaries": [
+    {
+      "itemId": "v1|256001234567|0",
+      "legacyItemId": "256001234567",
+      "title": "Lenovo ThinkPad X1 Carbon Gen 9 i7 16GB 512GB",
+      "price": {"value": "489.00", "currency": "CHF"},
+      "buyingOptions": ["FIXED_PRICE", "BEST_OFFER"],
+      "condition": "Gebraucht",
+      "conditionId": "3000",
+      "itemWebUrl": "https://www.ebay.ch/itm/256001234567",
+      "image": {"imageUrl": "https://i.ebayimg.com/images/g/abc/s-l1600.jpg"},
+      "additionalImages": [{"imageUrl": "https://i.ebayimg.com/images/g/def/s-l1600.jpg"}],
+      "itemLocation": {"postalCode": "80**", "country": "CH", "city": "Zürich"},
+      "seller": {"username": "techresale_ch", "feedbackPercentage": "99.8", "feedbackScore": 1520,
+                 "sellerAccountType": "BUSINESS"},
+      "shippingOptions": [{"shippingCostType": "FIXED", "shippingCost": {"value": "9.00", "currency": "CHF"}}],
+      "itemCreationDate": "2026-10-11T18:02:11.000Z",
+      "listingMarketplaceId": "EBAY_CH"
+    },
+    {
+      "itemId": "v1|187654321098|0",
+      "legacyItemId": "187654321098",
+      "title": "ThinkPad T14s Gen 2 AMD Ryzen 7 PRO",
+      "price": {"value": "353.27", "currency": "CHF", "convertedFromValue": "379.00",
+                "convertedFromCurrency": "EUR"},
+      "buyingOptions": ["FIXED_PRICE"],
+      "condition": "Gebraucht",
+      "itemWebUrl": "https://www.ebay.ch/itm/187654321098",
+      "image": {"imageUrl": "https://i.ebayimg.com/images/g/ghi/s-l1600.jpg"},
+      "itemLocation": {"postalCode": "78***", "country": "DE"},
+      "seller": {"username": "privat_seller", "feedbackPercentage": "100.0", "sellerAccountType": "INDIVIDUAL"},
+      "shippingOptions": [{"shippingCostType": "CALCULATED"}],
+      "itemCreationDate": "2026-10-11T17:40:00.000Z",
+      "listingMarketplaceId": "EBAY_DE"
+    },
+    {
+      "itemId": "v1|125000000001|0",
+      "title": "",
+      "price": {"value": "10.00", "currency": "CHF"},
+      "buyingOptions": ["FIXED_PRICE"],
+      "itemWebUrl": "https://www.ebay.ch/itm/125000000001"
+    }
+  ]
+}

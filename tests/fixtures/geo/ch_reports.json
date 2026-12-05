@@ -1,0 +1,162 @@
+[
+  {
+    "report": {
+      "precision": "exact",
+      "distance_home_km": 4.1,
+      "oev_class": "B",
+      "oev_checked": true,
+      "road_noise_db": 58.2,
+      "road_noise_night_db": 49.0,
+      "rail_noise_db": null,
+      "building": {
+        "year_built": 1965,
+        "storeys": 5,
+        "dwellings": 12,
+        "footprint_m2": 400,
+        "heating": "heat pump",
+        "address": "X 1"
+      },
+      "nearest_stops": [
+        {
+          "id": "47.38",
+          "name": "Stop 47.38",
+          "distance_m": 150
+        },
+        {
+          "id": "9",
+          "name": "Other",
+          "distance_m": 400
+        }
+      ],
+      "commutes": [
+        {
+          "label": "ETH",
+          "max_minutes": 20,
+          "anchor": [
+            47.3763,
+            8.5476
+          ],
+          "straight_km": 0.45,
+          "minutes": 7,
+          "mode": "walk",
+          "ok": true
+        },
+        {
+          "label": "Winterthur",
+          "max_minutes": 30,
+          "anchor": [
+            47.4999,
+            8.7241
+          ],
+          "straight_km": 19.37,
+          "minutes": 22,
+          "transfers": 1,
+          "walk_minutes": 4,
+          "from_stop": "Stop 47.38",
+          "to_stop": "Stop 47.5",
+          "mode": "transit",
+          "ok": true
+        }
+      ],
+      "amenities": {
+        "supermarkets_600m": 3,
+        "parks_800m": 2,
+        "schools_800m": 1,
+        "restaurants_500m": 7
+      },
+      "missing": []
+    },
+    "text": "Location precision: exact\nPublic transport quality class (ÖV-Güteklasse; A/B excellent, D or none means car-dependent): B\nRoad noise: 58 dB(A) day, 49 night (WHO guideline 53, Swiss residential limit 60 day; above 60 by day is a real drawback, above 65 serious)\nBuilding register: built 1965, 5 storeys, 12 dwellings, heating heat pump\nNearest stops: Stop 47.38 150 m, Other 400 m\nCommute to ETH: 7 min on foot, user's limit 20\nCommute to Winterthur: 22 min, 1 transfer(s), user's limit 30\nWithin walking distance: 3 shops (600 m), 2 parks/playgrounds (800 m), 1 schools/kindergartens (800 m), 7 restaurants/cafés (500 m)\nDistance from the user's home postcode: 4.1 km"
+  },
+  {
+    "report": {
+      "precision": "postcode",
+      "distance_home_km": 4.1,
+      "oev_class": "B",
+      "oev_checked": false,
+      "nearest_stops": [
+        {
+          "id": "47.41",
+          "name": "Stop 47.41",
+          "distance_m": 150
+        },
+        {
+          "id": "9",
+          "name": "Other",
+          "distance_m": 400
+        }
+      ],
+      "commutes": [
+        {
+          "label": "Gym",
+          "max_minutes": null,
+          "anchor": [
+            47.39,
+            8.51
+          ],
+          "straight_km": 3.06,
+          "minutes": 22,
+          "transfers": 1,
+          "walk_minutes": 4,
+          "from_stop": "Stop 47.41",
+          "to_stop": "Stop 47.39",
+          "mode": "transit"
+        }
+      ],
+      "missing": [
+        "noise and building (location only known to the postcode)",
+        "amenities (OpenStreetMap unavailable)"
+      ]
+    },
+    "text": "Location precision: postcode\nPublic transport quality class (ÖV-Güteklasse; A/B excellent, D or none means car-dependent): B\nNearest stops: Stop 47.41 150 m, Other 400 m\nCommute to Gym: 22 min, 1 transfer(s)\nDistance from the user's home postcode: 4.1 km\nUnavailable: noise and building (location only known to the postcode); amenities (OpenStreetMap unavailable)"
+  },
+  {
+    "report": {
+      "precision": "address",
+      "distance_home_km": 155.9,
+      "oev_class": null,
+      "oev_checked": false,
+      "road_noise_db": 58.2,
+      "road_noise_night_db": 49.0,
+      "rail_noise_db": null,
+      "nearest_stops": [
+        {
+          "id": "46.0",
+          "name": "Stop 46.0",
+          "distance_m": 150
+        },
+        {
+          "id": "9",
+          "name": "Other",
+          "distance_m": 400
+        }
+      ],
+      "commutes": [
+        {
+          "label": "Nowhere",
+          "max_minutes": 60,
+          "anchor": [
+            45.0,
+            7.0
+          ],
+          "straight_km": 188.61,
+          "minutes": 612,
+          "mode": "transit",
+          "estimated": true,
+          "ok": false
+        }
+      ],
+      "amenities": {
+        "supermarkets_600m": 3,
+        "parks_800m": 2,
+        "schools_800m": 1,
+        "restaurants_500m": 7
+      },
+      "missing": [
+        "transit class",
+        "building register"
+      ]
+    },
+    "text": "Location precision: address\nRoad noise: 58 dB(A) day, 49 night (WHO guideline 53, Swiss residential limit 60 day; above 60 by day is a real drawback, above 65 serious)\nNearest stops: Stop 46.0 150 m, Other 400 m\nCommute to Nowhere: 612 min (estimated, routing unavailable), user's limit 60\nWithin walking distance: 3 shops (600 m), 2 parks/playgrounds (800 m), 1 schools/kindergartens (800 m), 7 restaurants/cafés (500 m)\nDistance from the user's home postcode: 155.9 km\nUnavailable: transit class; building register"
+  }
+]

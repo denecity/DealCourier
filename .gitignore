@@ -3,11 +3,14 @@
 config.yaml
 .claude
 
+# Cloudflare
+.wrangler/
+
 # Personal working notes
 todo.md
 
 # Data
-data/
+/data/
 logs/
 
 # Python

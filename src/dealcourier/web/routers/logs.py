@@ -12,7 +12,7 @@ Line format (must match ``logging_setup.FILE_FORMAT``):
 
     %(asctime)s | %(levelname)-7s | %(threadName)-14s | %(name)s | %(message)s
 
-e.g. ``2026-07-16 20:21:10 | INFO    | eval-1         | dealcourier.ai.evaluator | ...``
+e.g. ``2026-07-16 20:21:10 | INFO    | eval-1         | dealcourier.pipeline | ...``
 
 Lines written before the thread column was added still parse -- the thread
 group is optional, so historical log files keep working.
@@ -24,12 +24,14 @@ import os
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 
 from dealcourier.config import get_config
+from dealcourier.web.auth import require_admin
 
-router = APIRouter(tags=["logs"])
+# Admin only: the log names every user and every hunt.
+router = APIRouter(tags=["logs"], dependencies=[Depends(require_admin)])
 
 # Cap on how many lines /api/logs reads from the file to keep the
 # endpoint cheap even after a long-running process has produced a
@@ -102,6 +104,27 @@ def _iter_lines(path: Path):
                 entry = _parse_line(line)
                 if entry:
                     yield entry
+
+
+_LISTING = re.compile(r"\blisting (\d+)")
+
+
+def run_lines(start: str, end: str, thread: str, listing_ids: set[int], until: str) -> list[dict]:
+    """One run's log, oldest first: what its connector thread logged between
+    `start` and `end`, and whatever later (up to `until`) names one of the
+    listings it brought in -- their judgements, failures. Times are the log
+    file's local "YYYY-MM-DD HH:MM:SS"; only the current file is read."""
+    out = []
+    for e in _iter_lines(_log_path()):
+        if e["timestamp"] < start:
+            break
+        if e["timestamp"] > until:
+            continue
+        mine = e["thread"] == thread and e["timestamp"] <= end
+        named = any(int(i) in listing_ids for i in _LISTING.findall(e["message"]))
+        if mine or named:
+            out.append(e)
+    return out[::-1]
 
 
 @router.get("/logs")

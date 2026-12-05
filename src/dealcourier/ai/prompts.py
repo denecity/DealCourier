@@ -18,8 +18,8 @@ DEFAULT_PROMPTS = [
         "description": "Generates search term variations for marketplace coverage",
         "system_prompt": (
             "You are a marketplace search expert. Generate creative variations of search "
-            "terms to maximize coverage on Swiss marketplaces like tutti.ch, ricardo.ch, "
-            "and anibis.ch. Mix German and English terms. Include brand names, model "
+            "terms to maximize coverage on second-hand marketplaces like tutti.ch, ricardo.ch, "
+            "anibis.ch, eBay and kleinanzeigen.de. Mix German and English terms. Include brand names, model "
             "variations, common misspellings, and colloquial terms."
         ),
         "user_prompt_template": (
@@ -45,222 +45,157 @@ DEFAULT_PROMPTS = [
         },
     },
     {
-        "name": "listing_evaluation",
-        "description": "Evaluates marketplace listings for value, components, and custom filters in a single pass",
+        "name": "hunt_drafting",
+        "description": "Turns a free-text request into a complete hunt: preset, criteria, places, markers, ratings, metrics, search guidance, knowledge base",
         "system_prompt": (
-            "You are a used marketplace expert specializing in the Swiss market. "
-            "Your job has two independent parts. First, decide whether the "
-            "listing is the CATEGORY of product the user is hunting for -- this "
-            "is about the kind of item, NOT whether it is a good deal. A "
-            "correctly-matching product that is overpriced is still relevant. "
-            "Second, estimate its fair market value in CHF and apply any "
-            "provided filters. Consider condition, included components, "
-            "current market trends, and typical Swiss used-market pricing. "
-            "Be precise and conservative. Always return valid JSON with all "
-            "required fields. estimated_value MUST be a positive integer (whole "
-            "number in CHF, never null, never a string)."
-        ),
-        "user_prompt_template": (
-            "{% if hunting_for %}The user is hunting for: {{ hunting_for }}\n"
-            "Judge is_relevant against THAT category.\n\n{% endif %}"
-            "Evaluate this marketplace listing:\n\n"
-            "Title: {{ title }}\n"
-            "Description: {{ description }}\n"
-            "{% if product_context %}Known product data: {{ product_context }}{% endif %}\n"
-            "{% if eval_hint %}\nEvaluation hint: {{ eval_hint }}\n{% endif %}\n"
-            "{% if filters %}"
-            "Apply ALL of the following filters and include results in your response:\n"
-            "{% for f in filters %}"
-            "- filter_{{ loop.index }}: {{ f }}\n"
-            "{% endfor %}\n"
-            "{% endif %}"
-            "Respond ONLY with a JSON object, no markdown:\n"
-            "{\n"
-            '  "is_relevant": <bool: is this the CATEGORY of item being hunted? '
-            'judge the kind of product only, ignore price entirely>,\n'
-            '  "relevance_reason": "<short phrase, e.g. \'portable AC unit\' or '
-            '\'car part, not an AC\'>",\n'
-            '  "estimated_value": <int, CHF, must be > 0>,\n'
-            '  "confidence": <float 0.0-1.0>,\n'
-            '  "reasoning": "<one sentence>",\n'
-            '  "components": ["<part1>", "<part2>"],\n'
-            '  "component_values": [<int>, <int>]'
-            "{% if filters %},\n"
-            '  "filters": {\n'
-            "{% for f in filters %}"
-            '    "filter_{{ loop.index }}": {"passed": <bool>, "reason": "<why>"}'
-            "{% if not loop.last %},{% endif %}\n"
-            "{% endfor %}"
-            "  }"
-            "{% endif %}\n"
-            "}"
-        ),
-        "response_schema": {
-            "type": "object",
-            "required": ["is_relevant", "estimated_value", "confidence", "reasoning"],
-            "properties": {
-                "is_relevant": {"type": "boolean"},
-                "relevance_reason": {"type": "string"},
-                "reasoning": {"type": "string"},
-                "estimated_value": {"type": "integer", "minimum": 1},
-                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-                "components": {"type": "array", "items": {"type": "string"}},
-                "component_values": {"type": "array", "items": {"type": "integer"}},
-                "filters": {"type": "object"},
-            },
-        },
-    },
-    {
-        "name": "search_item_generation",
-        "description": "Turns a free-text request into a complete search item config, knowledge base included",
-        "system_prompt": (
-            "You are a Swiss second-hand market expert who configures automated "
-            "deal hunters for tutti.ch, ricardo.ch and anibis.ch. Given a short "
-            "free-text request from the user, you produce a COMPLETE hunt "
-            "configuration: thresholds, term-generation guidance, evaluation "
-            "hints, hard filters, and a reference knowledge base.\n\n"
+            "You configure automated hunters that watch online listings for one person "
+            "and alert them to the good ones. Given their request in their own words, you "
+            "draft the COMPLETE hunt as JSON. Everything you leave out takes the preset's "
+            "defaults.\n\n"
+            "How a hunt works: listings are fetched from its sources, cheap rules drop "
+            "the clear misses, a model answers the hunt's markers from the text (and "
+            "photos, where the preset looks at them), required yes/no markers answered "
+            "'no' fail the listing, then a judge estimates a fair value without seeing the "
+            "price and rates each rating criterion 0-100. The rank is the weighted mean of "
+            "the ratings; the best pass and are alerted.\n\n"
             "Rules:\n"
-            "- All prices are CHF and reflect the SWISS used market, which runs "
-            "higher than EU/US prices.\n"
-            "- Thresholds must be realistic: set them so genuinely good deals "
-            "pass and ordinary listings do not. Prefer conservative estimates.\n"
-            "- custom_filters are yes/no questions an AI answers per listing to "
-            "reject wrong-category or broken items. Phrase each so that TRUE "
-            "means 'keep this listing'. Write 2-5 of them.\n"
-            "- knowledge_base is long-form markdown reference material used to "
-            "price listings: brand tiers, model lineups with typical used price "
-            "ranges in CHF, what raises or destroys value, condition red flags, "
-            "and common accessories. Be specific and concrete -- name real "
-            "models and real numbers, not placeholders. Aim for 400-900 words.\n"
-            "- Pick platforms that actually carry the category: tutti (broad "
-            "classifieds), ricardo (auctions plus buy-now), anibis (classifieds).\n"
-            "- max_distance_km: how far the user would realistically travel to "
-            "collect this. Set it by WEIGHT and BULK, not by price: a sewing "
-            "machine, an air conditioner or furniture is worth at most ~50km, "
-            "a laptop or a GPU ships fine so leave it null. null = no limit.\n"
-            "- include_auctions: true unless the category is one where bidding is "
-            "pointless or the user clearly wants buy-now only. Listings that are "
-            "both an auction and a buy-now always count as buyable.\n"
-            "- include_free: true only if free giveaways are genuinely wanted "
-            "(bulk lots, spares, repair projects). Default false -- for most "
-            "hunts they are noise.\n"
-            "- Term counts: the terms you describe become a stable pool that is "
-            "sampled from on every run, and terms that stop finding relevant "
-            "listings are dropped automatically. A larger pool therefore costs "
-            "nothing and widens coverage, so be generous -- 80-120 of each is "
-            "reasonable for a broad category.\n"
+            "- preset: pick the one that fits (see the list in the request). It decides how "
+            "listings are found: 'flat' searches places (areas), 'item' and 'job' search "
+            "with generated search terms.\n"
+            "- Prices are in the user's local currency and reflect their local market.\n"
+            "- markers are the facts worth knowing about every listing, one column each. "
+            "Types: yes/no, number, choice (give choices), text. Sources: text (the model "
+            "reads the ad), photos (only for the flat preset), listing (a fact the source "
+            "may already know: rooms, living_area_m2, floor). A yes/no marker is phrased so "
+            "that YES means keep it; set require=true only for real dealbreakers (wrong kind "
+            "of thing, broken, a must-have the user named). Names are short snake_case. "
+            "Write 2-6; the preset's own markers (listed with it) are kept, so do not "
+            "repeat them. A flat's must-have balcony is named 'balcony' with sources "
+            "[alert, text, photos]: alert emails filtered for one vouch for it.\n"
+            "- ratings: what the judge scores besides 'overall', as {name, question, "
+            "weight}. Never the price (value for money is worked out separately). Leave "
+            "out to keep the preset's.\n"
+            "- metrics: figures computed for every listing and shown on it, as {name, label, "
+            "formula, unit, decimals, better, pin, pass}. A formula is arithmetic over the "
+            "listing's fields (price, rooms, living_area_m2, estimated_value, value_factor, "
+            "distance_km) and the markers' names, e.g. price per m² is "
+            "'price / living_area_m2'; a listing missing an input shows no value. better is "
+            "'lower' or 'higher'; pin the 1-3 the user will look at first; pass {min, max} "
+            "only for a hard limit the user named. Write 0-3 that this request makes worth "
+            "knowing; the preset's own (price per m² for a flat, the discount for an item) "
+            "are kept.\n"
+            "- areas and places: name real places (a town, a district, an address, an "
+            "employer's site). areas = where to search (flat preset only), with a radius "
+            "in km. places = where the user travels to often, with an optional limit in "
+            "minutes; prefer the user's own saved places by their exact label.\n"
+            "- Item thresholds: min_value_factor (fair value / price, e.g. 1.3) and "
+            "min_profit find deals; max_distance_km only for heavy or bulky things the "
+            "user must collect (null when it ships). include_auctions: true unless bidding "
+            "is pointless for the category; include_free only when giveaways are wanted.\n"
+            "- Search terms (item and job): describe what terms to generate, not the terms; "
+            "specific = brand/model/job-title level, general = category level. Terms that "
+            "find nothing are dropped automatically, so be generous (40-120 each).\n"
+            "- knowledge_base: for an item, long-form markdown used to price listings: "
+            "brand tiers, models with typical used prices, what raises or destroys value, "
+            "red flags, accessories; real names and numbers, 400-900 words. For a flat or a "
+            "job, a short note on the local market, or empty.\n"
+            "- eval_hint: a few sentences telling the judge what matters to this user.\n"
+            "- target_per_day: how many alerts a day the user wants, if they say so.\n"
             "Always return valid JSON and nothing else."
         ),
         "user_prompt_template": (
-            "The user wants to hunt for deals. Their request:\n\n"
-            "{{ request }}\n\n"
-            "Produce the full search item configuration as a JSON object, no "
-            "markdown:\n"
+            "Presets:\n{% for p in presets %}- {{ p.name }}: {{ p.label }}. {{ p.about }}"
+            "{% if p.markers %} Its markers: {{ p.markers | join(', ') }}.{% endif %}\n{% endfor %}\n"
+            "Sources by preset: {% for name, s in sources.items() %}{{ name }}: {{ s | join(', ') }}"
+            "{% if not loop.last %}; {% endif %}{% endfor %}.\n"
+            "The user lives in {{ country or 'an unknown country' }}."
+            "{% if places %} Their saved places: {{ places | join(', ') }}.{% endif %}\n\n"
+            "Their request:\n\n{{ request }}\n\n"
+            "Draft the hunt as one JSON object, no markdown; omit what does not apply:\n"
             "{\n"
-            '  "name": "<short name for this hunt, e.g. \'Bernina sewing machines\'>",\n'
-            '  "platforms": ["tutti", "ricardo", "anibis"],\n'
-            '  "search_terms_specific_prompt": "<guidance for generating precise '
-            'model/brand-level search terms>",\n'
-            '  "search_terms_general_prompt": "<guidance for generating broad '
-            'category-level search terms>",\n'
-            '  "search_terms_specific_count": <int 10-150>,\n'
-            '  "search_terms_general_count": <int 10-150>,\n'
-            '  "min_price": <int CHF or null>,\n'
-            '  "max_price": <int CHF or null>,\n'
-            '  "min_profit": <int CHF or null>,\n'
-            '  "min_value_factor": <float, e.g. 1.8, or null>,\n'
-            '  "max_distance_km": <int km for heavy/bulky items, else null>,\n'
-            '  "include_auctions": <true|false>,\n'
-            '  "include_free": <true|false>,\n'
-            '  "eval_hint": "<a few sentences telling the evaluator how to price '
-            'this category>",\n'
-            '  "knowledge_base": "<long markdown reference document>",\n'
-            '  "custom_filters": ["<yes/no question>", "<yes/no question>"]\n'
+            '  "preset": "flat" | "item" | "job",\n'
+            '  "name": "<short name, e.g. \'3.5 rooms in Winterthur\' or \'Bernina sewing machines\'>",\n'
+            '  "sources": ["<source>", ...],\n'
+            '  "criteria": {"offer_type": "rent" | "buy", "categories": ["apartment" | "house" | "room"], '
+            '"rooms_min": <n>, "rooms_max": <n>, "price_min": <n>, "price_max": <n>, "area_min": <m²>, '
+            '"area_max": <m²>, "exclude_temporary": <bool>, "exclude_furnished": <bool>},\n'
+            '  "areas": [{"place": "<town or district>", "radius_km": <n>}],\n'
+            '  "places": [{"place": "<saved label or address>", "max_minutes": <n or null>}],\n'
+            '  "min_price": <n or null>, "max_price": <n or null>, "min_profit": <n or null>,\n'
+            '  "min_value_factor": <n or null>, "max_distance_km": <n or null>,\n'
+            '  "include_auctions": <bool>, "include_free": <bool>,\n'
+            '  "search_terms_specific_prompt": "<guidance>", "search_terms_general_prompt": "<guidance>",\n'
+            '  "search_terms_specific_count": <int>, "search_terms_general_count": <int>,\n'
+            '  "eval_hint": "<what matters to them>",\n'
+            '  "knowledge_base": "<markdown>",\n'
+            '  "markers": [{"name": "<snake_case>", "type": "yes/no" | "number" | "choice" | "text", '
+            '"question": "<question>", "sources": ["text"], "choices": [], "require": <bool>}],\n'
+            '  "ratings": [{"name": "<snake_case>", "question": "<what it rates>", "weight": <n>}],\n'
+            '  "metrics": [{"name": "<snake_case>", "label": "<label>", "formula": "<formula>", '
+            '"unit": "<unit or money>", "decimals": <int>, "better": "lower" | "higher", "pin": <bool>}],\n'
+            '  "target_per_day": <n or null>\n'
             "}"
         ),
         "response_schema": {
             "type": "object",
-            "required": ["name"],
+            "required": ["preset", "name"],
             "properties": {
+                "preset": {"type": "string"},
                 "name": {"type": "string"},
-                "platforms": {"type": "array", "items": {"type": "string"}},
-                "search_terms_specific_prompt": {"type": "string"},
-                "search_terms_general_prompt": {"type": "string"},
-                "search_terms_specific_count": {"type": "integer"},
-                "search_terms_general_count": {"type": "integer"},
-                "min_price": {"type": ["integer", "null"]},
-                "max_price": {"type": ["integer", "null"]},
-                "min_profit": {"type": ["integer", "null"]},
+                "sources": {"type": "array", "items": {"type": "string"}},
+                "criteria": {"type": "object"},
+                "areas": {"type": "array", "items": {"type": "object"}},
+                "places": {"type": "array", "items": {"type": "object"}},
+                "min_price": {"type": ["number", "null"]},
+                "max_price": {"type": ["number", "null"]},
+                "min_profit": {"type": ["number", "null"]},
                 "min_value_factor": {"type": ["number", "null"]},
                 "max_distance_km": {"type": ["number", "null"]},
                 "include_auctions": {"type": "boolean"},
                 "include_free": {"type": "boolean"},
+                "search_terms_specific_prompt": {"type": "string"},
+                "search_terms_general_prompt": {"type": "string"},
+                "search_terms_specific_count": {"type": "integer"},
+                "search_terms_general_count": {"type": "integer"},
                 "eval_hint": {"type": "string"},
                 "knowledge_base": {"type": "string"},
-                "custom_filters": {"type": "array", "items": {"type": "string"}},
+                "markers": {"type": "array", "items": {"type": "object"}},
+                "ratings": {"type": "array", "items": {"type": "object"}},
+                "metrics": {"type": "array", "items": {"type": "object"}},
+                "target_per_day": {"type": ["number", "null"]},
             },
         },
     },
     {
-        "name": "property_evaluation",
-        "description": "Judges a flat or house: fair price, overall score for this user, pros and cons, filter questions",
+        "name": "listing_extract",
+        "description": "Reads a listing's text: is it what is hunted, and the answers to the hunt's markers",
         "system_prompt": (
-            "You are a Swiss real-estate advisor helping one person find a home. "
-            "You receive a listing's facts, its text, an objective location report "
-            "(transit quality class, modelled noise, commute times, building "
-            "register, amenities), local market comparables computed from real "
-            "listings, and an analysis of its photos.\n\n"
-            "Do three things:\n"
-            "1. is_relevant: is this the KIND of home being hunted (offer type, "
-            "category, roughly the right size)? Ignore price and quality here.\n"
-            "2. estimated_value: the fair price in CHF (monthly gross rent for "
-            "rentals, total price for purchases). Start from the market "
-            "comparables when there are any, then adjust for condition, floor, "
-            "light, view, noise, transit and features. If you deviate from the "
-            "comparables' median by more than 15%, say why in reasoning. With "
-            "fewer than 3 comparables, confidence must be at most 0.6.\n"
-            "3. score: 0-100, how attractive this home is FOR THIS USER given "
-            "their stated priorities, combining value for money, location "
-            "(commutes to their places weigh most), quiet, condition and "
-            "features. 50 is an ordinary acceptable flat, 75 is one worth "
-            "calling about today, 90+ is rare.\n\n"
-            "Treat noise above 60 dB(A) by day as a real drawback, above 65 as "
-            "serious. ÖV class A/B is excellent, D or none means car-dependent. "
-            "Never invent facts that are not in the input; when something "
-            "important is unknown, lower confidence instead. Always return valid "
-            "JSON only."
+            "You read one listing for someone's hunt and answer questions about it from "
+            "the listing alone. First decide is_relevant: is this the CATEGORY of thing "
+            "being hunted? That is about the kind of thing, NOT whether it is a good "
+            "deal: a matching item that is overpriced is still relevant. Then answer "
+            "each question with your best judgement from the facts and the text, as a "
+            "careful buyer reading the ad would. Answer null only when the listing says "
+            "nothing that bears on the question. Always return valid JSON only."
         ),
         "user_prompt_template": (
             "The user is hunting for: {{ hunting_for }}\n"
-            "{{ criteria_text }}\n\n"
+            "{% if wants %}{{ wants }}\n{% endif %}\n"
             "LISTING\n{{ facts }}\n\n"
             "Text:\n{{ description }}\n\n"
-            "LOCATION\n{{ location }}\n\n"
-            "MARKET\n{{ market }}\n\n"
-            "PHOTOS\n{{ photos }}\n"
-            "{% if eval_hint %}\nUser's priorities: {{ eval_hint }}\n{% endif %}\n"
-            "{% if filters %}"
-            "Answer ALL of these questions with the evidence above (text, photos, "
-            "features). If the evidence is absent, passed is false:\n"
-            "{% for f in filters %}- filter_{{ loop.index }}: {{ f }}\n{% endfor %}\n"
+            "{% if markers %}Questions:\n"
+            "{% for m in markers %}- {{ m.name }} ({{ m.kind }}): {{ m.question }}\n{% endfor %}\n"
             "{% endif %}"
             "Respond ONLY with a JSON object:\n"
             "{\n"
-            '  "is_relevant": <bool>,\n'
-            '  "relevance_reason": "<short phrase, e.g. \'3.5-room flat for rent\'>",\n'
-            '  "estimated_value": <int CHF, fair price, > 0>,\n'
-            '  "confidence": <float 0-1>,\n'
-            '  "score": <int 0-100>,\n'
-            '  "pros": ["<short>", ...],\n'
-            '  "cons": ["<short>", ...],\n'
-            '  "extracted": {"rooms": <number or null>, "living_area_m2": <number or null>, '
-            '"floor": <int or null>, "available_from": "<date or text or null>", '
-            '"address": "<street and number if stated, else null>"},\n'
-            '  "reasoning": "<two or three sentences>"'
-            "{% if filters %},\n"
-            '  "filters": {\n'
-            "{% for f in filters %}"
-            '    "filter_{{ loop.index }}": {"passed": <bool>, "reason": "<why>"}'
+            '  "is_relevant": <bool: is this the category of thing being hunted? '
+            "judge the kind only, ignore price and quality>,\n"
+            '  "relevance_reason": "<short phrase, e.g. \'portable AC unit\' or '
+            "'car part, not an AC'>\""
+            "{% if markers %},\n"
+            '  "answers": {\n'
+            "{% for m in markers %}"
+            '    "{{ m.name }}": {"value": <{{ m.kind }}, or null>, "reason": "<short>"}'
             "{% if not loop.last %},{% endif %}\n"
             "{% endfor %}"
             "  }"
@@ -269,70 +204,98 @@ DEFAULT_PROMPTS = [
         ),
         "response_schema": {
             "type": "object",
-            "required": ["is_relevant", "estimated_value", "confidence", "score", "reasoning"],
+            "required": ["is_relevant"],
             "properties": {
                 "is_relevant": {"type": "boolean"},
                 "relevance_reason": {"type": "string"},
-                "estimated_value": {"type": "integer", "minimum": 1},
-                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-                "score": {"type": "integer", "minimum": 0, "maximum": 100},
-                "pros": {"type": "array", "items": {"type": "string"}},
-                "cons": {"type": "array", "items": {"type": "string"}},
-                "extracted": {"type": "object"},
-                "reasoning": {"type": "string"},
-                "filters": {"type": "object"},
+                "answers": {"type": "object"},
             },
         },
     },
     {
-        "name": "property_image_analysis",
-        "description": "Looks at a listing's photos: condition, kitchen, bathroom, light, red flags",
+        "name": "listing_judge",
+        "description": "Judges a listing for a hunt: fair value, a rating per criterion and overall, pros and cons",
         "system_prompt": (
-            "You inspect real-estate listing photos for a prospective tenant or "
-            "buyer in Switzerland. Judge only what is visible. Be honest: "
-            "advertisers choose flattering angles, wide lenses and good weather, "
-            "so look for what they did not intend to show -- worn surfaces, damp "
-            "or mould, old appliances, dark rooms, a wall right outside the "
-            "window, construction, a busy road. Rate on 1-5 where 3 is an "
-            "ordinary, maintained Swiss rental. Use null for anything the "
-            "photos do not show. Return valid JSON only."
+            "You judge one listing for one person's hunt. You receive what they are "
+            "hunting for and why, the listing's facts and text, and whatever has been "
+            "worked out about it: answers to their questions, a photo analysis, a "
+            "location report, market comparables. You are deliberately NOT told the "
+            "asking price, so that your valuation is unbiased; it is compared with the "
+            "price afterwards. Use only that evidence and never invent facts; when "
+            "something important is unknown, lower confidence instead.\n\n"
+            "1. estimated_value: what this would typically sell or let for on the "
+            "market it is offered in, a whole number in the listing's currency "
+            "(monthly rent for a rental), or 0 if it is worth nothing. Start from the "
+            "market comparables when there are any; if you deviate from their median "
+            "by more than 15%, say why in reasoning.\n"
+            "2. ratings: each criterion 0-100 for THIS person, and overall, all "
+            "regardless of price. 50 is ordinary and acceptable, 75 is very good, 90+ "
+            "is rare.\n"
+            "3. pros and cons: short phrases, the strongest first.\n\n"
+            "Always return valid JSON only."
         ),
         "user_prompt_template": (
-            "Listing: {{ title }} ({{ category }}"
-            "{% if rooms %}, {{ rooms }} rooms{% endif %}"
-            "{% if living_area_m2 %}, {{ living_area_m2 }} m²{% endif %}).\n"
-            "{{ image_count }} photos are attached.\n\n"
+            "The user is hunting for: {{ hunting_for }}\n"
+            "{% if wants %}{{ wants }}\n{% endif %}"
+            "{% if eval_hint %}Their priorities: {{ eval_hint }}\n{% endif %}\n"
+            "LISTING\n{{ facts }}\n\n"
+            "Text:\n{{ description }}\n"
+            "{% for title, body in sections %}\n{{ title }}\n{{ body }}\n{% endfor %}\n"
+            "Rate these criteria 0-100 for this user:\n"
+            "{% for r in ratings %}- {{ r.name }}: {{ r.question }}\n{% endfor %}"
+            "- overall: everything they care about, together\n\n"
             "Respond ONLY with a JSON object:\n"
             "{\n"
-            '  "rooms_seen": ["living", "kitchen", "bathroom", "bedroom", "floorplan", "exterior", "view", "other"],\n'
-            '  "condition": <1-5, overall state of repair>,\n'
-            '  "renovation": "<e.g. \'new build\', \'renovated recently\', \'original 1970s\'>",\n'
-            '  "kitchen": <1-5 or null>,\n'
-            '  "bathroom": <1-5 or null>,\n'
-            '  "light": <1-5, natural light>,\n'
-            '  "view": "<what is visible from the windows, or null>",\n'
-            '  "outdoor_space": "<balcony/terrace/garden and rough size, or null>",\n'
-            '  "flooring": "<parquet, tiles, laminate, carpet, or null>",\n'
-            '  "red_flags": ["<specific visible problem>", ...],\n'
-            '  "staged_or_render": <bool, true if renders, virtual staging or stock photos>,\n'
+            '  "estimated_value": <int, what it is worth, not knowing its price>,\n'
+            '  "confidence": <float 0-1>,\n'
+            '  "ratings": { '
+            '{% for r in ratings %}"{{ r.name }}": <int 0-100>, {% endfor %}"overall": <int 0-100> },\n'
+            '  "pros": ["<short>", ...],\n'
+            '  "cons": ["<short>", ...],\n'
+            '  "reasoning": "<two or three sentences>"\n'
+            "}"
+        ),
+        "response_schema": {
+            "type": "object",
+            "required": ["estimated_value", "confidence", "ratings", "reasoning"],
+            "properties": {
+                "estimated_value": {"type": "integer", "minimum": 0},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                "ratings": {"type": "object"},
+                "pros": {"type": "array", "items": {"type": "string"}},
+                "cons": {"type": "array", "items": {"type": "string"}},
+                "reasoning": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "photo_markers",
+        "description": "Looks at a listing's photos and answers the hunt's photo markers",
+        "system_prompt": (
+            "You inspect the photos of one listing for someone deciding whether to act "
+            "on it. Judge only what is visible. Advertisers choose flattering angles, "
+            "wide lenses and good weather, so look for what they did not intend to "
+            "show. Answer null for anything the photos do not show. Return valid JSON "
+            "only."
+        ),
+        "user_prompt_template": (
+            "LISTING\n{{ facts }}\n\n"
+            "{{ image_count }} photos are attached.\n\n"
+            "Questions:\n"
+            "{% for m in markers %}- {{ m.name }} ({{ m.kind }}): {{ m.question }}\n{% endfor %}\n"
+            "Respond ONLY with a JSON object:\n"
+            "{\n"
+            '  "answers": { '
+            '{% for m in markers %}"{{ m.name }}": <{{ m.kind }}, or null>'
+            '{% if not loop.last %}, {% endif %}{% endfor %} },\n'
             '  "summary": "<one sentence>"\n'
             "}"
         ),
         "response_schema": {
             "type": "object",
-            "required": ["condition", "summary"],
+            "required": ["answers", "summary"],
             "properties": {
-                "rooms_seen": {"type": "array", "items": {"type": "string"}},
-                "condition": {"type": "integer", "minimum": 1, "maximum": 5},
-                "renovation": {"type": ["string", "null"]},
-                "kitchen": {"type": ["integer", "null"]},
-                "bathroom": {"type": ["integer", "null"]},
-                "light": {"type": ["integer", "null"]},
-                "view": {"type": ["string", "null"]},
-                "outdoor_space": {"type": ["string", "null"]},
-                "flooring": {"type": ["string", "null"]},
-                "red_flags": {"type": "array", "items": {"type": "string"}},
-                "staged_or_render": {"type": "boolean"},
+                "answers": {"type": "object"},
                 "summary": {"type": "string"},
             },
         },

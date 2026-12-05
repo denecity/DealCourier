@@ -2,7 +2,7 @@
 
 Replaces the Cloudflare Access perimeter with auth the application owns, so the
 app is safe to publish on its own and one path (the MCP endpoint, which carries
-its own secret) can be exempted without poking a hole in someone else's policy.
+its own per-user token) can be exempted without poking a hole in someone else's policy.
 
 Standard OIDC authorization-code flow, done with httpx rather than an OAuth
 library: it is one redirect and one POST, and the ID token arrives straight from
@@ -27,10 +27,12 @@ import secrets
 from urllib.parse import quote, urlencode
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+from dealcourier import users
 from dealcourier.config import get_config
+from dealcourier.db.engine import get_session
 
 logger = logging.getLogger("dealcourier.web.auth")
 
@@ -42,9 +44,15 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 # Reachable without signing in.
 #   /health    -- start.bat polls it to know when to open the browser
 #   /auth/...  -- the sign-in flow itself, or there is no way to sign in
-#   /mcp/...   -- authenticated by its own URL secret; a Google session cookie
-#                 is meaningless to an MCP client
-PUBLIC_PATHS = frozenset({"/health"})
+#   /mcp/...   -- authenticated by the per-user token in its URL; a Google
+#                 session cookie is meaningless to an MCP client
+#   /sw.js     -- the alert worker. A browser refuses a worker script that
+#                 answers with a redirect, so an expired session would leave
+#                 the phone on the old one for good
+#   the icons  -- fetched by the phone itself (Home Screen, notifications),
+#                 not always with the session cookie
+PUBLIC_PATHS = frozenset({"/health", "/sw.js", "/static/icon-180.png", "/static/icon-192.png",
+                          "/static/badge-96.png"})
 PUBLIC_PREFIXES = ("/auth/", "/mcp/")
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
@@ -72,12 +80,7 @@ def is_local(request: Request) -> bool:
 
 
 def allowed_emails() -> set[str]:
-    cfg = get_config()
-    return {
-        e.strip().lower()
-        for e in (cfg.allowed_emails or "").split(",")
-        if e.strip()
-    }
+    return set(users.allowed_emails())
 
 
 def is_configured() -> bool:
@@ -85,7 +88,7 @@ def is_configured() -> bool:
     return bool(
         (cfg.google_client_id or "").strip()
         and (cfg.google_client_secret or "").strip()
-        and allowed_emails()
+        and (users.OPEN_SIGN_IN or allowed_emails())
     )
 
 
@@ -139,7 +142,7 @@ def current_user(request: Request) -> str | None:
     except AssertionError:
         # SessionMiddleware not installed (it is only added when configured).
         return None
-    if email and email.lower() in allowed_emails():
+    if users.may_sign_in(email):
         return email
     return None
 
@@ -321,7 +324,7 @@ async def auth_callback(request: Request, code: str = "", state: str = "", error
     if not email or not claims.get("email_verified"):
         return _page("Sign-in failed", "<h1>That account has no verified address</h1>", 403)
 
-    if email not in allowed_emails():
+    if not users.may_sign_in(email):
         logger.warning(f"Refused sign-in for {email}")
         return _page(
             "Not allowed",
@@ -344,13 +347,63 @@ async def auth_logout(request: Request):
     )
 
 
+def _resolve_user(email: str | None) -> int | None:
+    """The user id for a signed-in address, or the admin's for an anonymous
+    localhost request (the carve-out is the owner at their own machine)."""
+    session = get_session()
+    try:
+        if email:
+            user_id = users.user_id_for_email(session, email)
+            if user_id is None:  # added to allowed_emails since the last start
+                users.sync(session)
+                user_id = users.user_id_for_email(session, email)
+            if user_id is None and users.may_sign_in(email):   # open sign-in: first visit
+                user_id = users.ensure_user(session, email)
+            return user_id
+        return users.admin_id(session)
+    finally:
+        session.close()
+
+
+def current_user_id(request: Request) -> int:
+    """FastAPI dependency: who is asking. Set by the gate below; absent means
+    the request never went through it, which must not mean "anyone"."""
+    user_id = getattr(request.state, "user_id", None)
+    if user_id is None:
+        raise HTTPException(401, "Not signed in")
+    return user_id
+
+
+def require_admin(user_id: int = Depends(current_user_id)) -> int:
+    """For global settings: AI key, schedule, prompts, logs."""
+    if not users.is_admin(user_id):
+        raise HTTPException(403, "Only the admin can change this")
+    return user_id
+
+
+@router.get("/api/me")
+def me(user_id: int = Depends(current_user_id)):
+    return users.describe(user_id)
+
+
+@router.post("/api/me/mcp-token")
+def new_mcp_token(request: Request, user_id: int = Depends(current_user_id)):
+    """Issue this user's MCP connector URL, revoking the previous one. The
+    token is shown once; only its hash is stored."""
+    token = users.issue_mcp_token(user_id)
+    return {"url": f"{request.base_url}mcp/{token}"}
+
+
 async def auth_middleware(request: Request, call_next):
-    """Refuse anything that is neither public, local, nor signed in."""
+    """Refuse anything that is neither public, local, nor signed in, and
+    record who is asking for the routes behind the gate."""
     path = request.url.path
 
-    if is_public_path(path) or (
-        get_config().allow_local_without_login and is_local(request)
-    ):
+    if is_public_path(path):
+        return await call_next(request)
+
+    if get_config().allow_local_without_login and is_local(request):
+        request.state.user_id = _resolve_user(current_user(request))
         return await call_next(request)
 
     if not is_configured():
@@ -373,4 +426,5 @@ async def auth_middleware(request: Request, call_next):
             f"/auth/login?next={quote(path, safe='/')}", status_code=303
         )
 
+    request.state.user_id = _resolve_user(current_user(request))
     return await call_next(request)

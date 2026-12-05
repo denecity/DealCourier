@@ -9,17 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
 from dealcourier.web import auth, mcp_mount
-from dealcourier.web.routers import (
-    analytics,
-    dashboard,
-    hunts,
-    logs,
-    prompts,
-    properties,
-    scheduler,
-    search_items,
-    settings,
-)
+from dealcourier.web.routers import hunts, logs, prompts, scheduler, search_items, settings
 
 FRONTEND_DIR = Path(__file__).parent / "frontend"
 
@@ -27,14 +17,13 @@ FRONTEND_DIR = Path(__file__).parent / "frontend"
 async def lifespan(app: FastAPI):
     """Hold open whatever the mounted sub-apps need for the process lifetime.
 
-    Only the MCP endpoint needs anything today, and only when it is mounted at
-    all; see `mcp_mount`.
+    Only the MCP endpoint needs anything today; see `mcp_mount`.
     """
     async with mcp_mount.lifespan():
         yield
 
 
-app = FastAPI(title="DealCourier", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="DealCourier", version="3.0.0", lifespan=lifespan)
 
 # Sign-in, and the gate in front of everything else.
 #
@@ -47,15 +36,12 @@ app.add_middleware(SessionMiddleware, **auth.session_settings())
 app.include_router(auth.router)
 
 # Register API routers
-app.include_router(dashboard.router, prefix="/api")
-app.include_router(analytics.router, prefix="/api")
 app.include_router(hunts.router, prefix="/api")
 app.include_router(search_items.router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(scheduler.router, prefix="/api")
 app.include_router(prompts.router, prefix="/api")
 app.include_router(logs.router, prefix="/api")
-app.include_router(properties.router, prefix="/api")
 
 # Serve static files (CSS, JS). Mounted unconditionally: the dashboard loads
 # its stylesheets and scripts from here, so a missing directory should fail
@@ -63,7 +49,7 @@ app.include_router(properties.router, prefix="/api")
 static_dir = FRONTEND_DIR / "static"
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
-# The MCP endpoint for Claude, mounted only when a secret path is configured.
+# The MCP endpoint for Claude, at /mcp/<user token>.
 # Must happen at import time: the lifespan above starts its session manager,
 # and that only exists once the sub-app has been built.
 mcp_mount.mount(app)
@@ -98,6 +84,35 @@ async def index():
         html = html.replace("__STATIC_VERSION__", static_version())
         return HTMLResponse(html)
     return {"message": "DealCourier API is running. Frontend not found."}
+
+
+@app.get("/manifest.webmanifest")
+async def manifest():
+    """What a phone needs to install the dashboard as an app (D16)."""
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse({
+        "name": "DealCourier", "short_name": "DealCourier", "start_url": "/", "scope": "/",
+        "display": "standalone", "background_color": "#0e0d14", "theme_color": "#131220",
+        "icons": [
+            {"src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+            {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/static/icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    }, media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+async def service_worker():
+    """Shows alerts and opens them (notifications/push). Served from the root,
+    not /static: a service worker only reaches pages under its own path."""
+    from fastapi.responses import FileResponse
+
+    # no-cache: the browser asks again on every check, so a change reaches
+    # phones the next time the app is opened.
+    return FileResponse(static_dir / "sw.js", media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health")

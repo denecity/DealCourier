@@ -9,17 +9,27 @@ from pathlib import Path
 
 import pytest
 
+from conftest import as_admin, fake_model, judge, load_item
+
 from dealcourier.db.engine import get_session
 from dealcourier.db.models import Listing, SearchItem
+from dealcourier.connectors import Sighting
+from dealcourier.connectors import mailbox
+from dealcourier.connectors.base import parse_price
+from dealcourier.connectors.mailbox import parse_address, parse_bytes, to_sighting
 from dealcourier.realestate import mailalerts
-from dealcourier.realestate.mailalerts import parse_bytes, parse_price, parse_address
 from dealcourier.timeutil import utc_now
+from test_connectors import FakeIMAP
 
 MAIL = Path(__file__).parent / "fixtures" / "mail"
 
 
 def load(name):
     return parse_bytes((MAIL / name).read_bytes())
+
+
+def ingest(items):
+    return mailalerts.ingest([to_sighting(i) for i in items])
 
 
 # ─── Parsing ───────────────────────────────────────────────────────────────
@@ -51,11 +61,10 @@ def test_immoscout24_alert():
 def test_smg_ids_are_not_guessed_when_photos_and_cards_do_not_pair(monkeypatch):
     """A card without a photo would shift every later pairing by one, so then
     no tracked card gets a photo id at all."""
-    monkeypatch.setattr(mailalerts, "_SMG_IMG", __import__("re").compile("(?!)"))
+    monkeypatch.setattr(mailbox, "_SMG_IMG", __import__("re").compile("(?!)"))
     [item] = load("immoscout24_1.eml")
     assert item.listing_id.startswith("s") and item.image is None
-    raw = mailalerts.to_raw(item)
-    assert raw.property_details["smg_id"] is None
+    assert to_sighting(item).attributes["smg_id"] is None
 
 
 def test_comparis_new_and_price_updates():
@@ -75,14 +84,14 @@ def test_comparis_new_and_price_updates():
 def test_comparis_price_only_email():
     [item] = load("comparis_price.eml")
     assert item.price_update and item.price == 690
-    assert mailalerts.category_of(item.title) == "other"  # a storage room
+    assert mailbox.category_of(item.title) == "other"  # a storage room
 
 
 def test_comparis_identity_ignores_price():
     """A price update has to map onto the listing it updates."""
-    a = mailalerts.AlertListing("comparis", "", "Flat", "u", price=1800, street="A 1", postcode="8000", rooms=2)
-    b = mailalerts.AlertListing("comparis", "", "Flat", "u", price=1650, street="A 1", postcode="8000", rooms=2)
-    assert mailalerts.comparis_identity(a) == mailalerts.comparis_identity(b)
+    a = mailbox.AlertListing("comparis", "", "Flat", "u", price=1800, street="A 1", postcode="8000", rooms=2)
+    b = mailbox.AlertListing("comparis", "", "Flat", "u", price=1650, street="A 1", postcode="8000", rooms=2)
+    assert mailbox.comparis_identity(a) == mailbox.comparis_identity(b)
 
 
 @pytest.mark.parametrize("text, value", [
@@ -102,8 +111,8 @@ def test_addresses(text, parts):
 
 
 def test_mojibake_is_repaired():
-    assert mailalerts.fix_mojibake("GemÃ¼tliches WG-Zimmer") == "Gemütliches WG-Zimmer"
-    assert mailalerts.fix_mojibake("Gemütlich") == "Gemütlich"
+    assert mailbox.fix_mojibake("GemÃ¼tliches WG-Zimmer") == "Gemütliches WG-Zimmer"
+    assert mailbox.fix_mojibake("Gemütlich") == "Gemütlich"
 
 
 # ─── Ingest ────────────────────────────────────────────────────────────────
@@ -113,17 +122,22 @@ ZURICH = {"label": "Zürich", "lat": 47.38, "lon": 8.535, "radius_km": 6}
 
 @pytest.fixture()
 def hunt(db, monkeypatch):
-    from dealcourier.realestate import geo
-    from dealcourier.scheduler import eval_queue
+    from dealcourier import geo, pipeline
 
-    monkeypatch.setattr(geo, "geocode", lambda text: None)  # postcode centroids only
+    monkeypatch.setattr(geo, "geocode", lambda text, country=None: None)  # postcode centroids only
     queued = []
-    monkeypatch.setattr(eval_queue, "submit", lambda ids: queued.extend(ids))
+    monkeypatch.setattr(pipeline, "submit", lambda ids: queued.extend(ids))
+    from dealcourier.pipeline import presets
+
+    _, flat = presets.preset("flat")
+    balcony = {"name": "balcony", "type": "yes/no", "question": "Does it have a balcony?",
+               "require": True, "sources": ["alert", "text", "photos"]}
     session = get_session()
     item = SearchItem(
-        name="Flat", kind="property", enabled=True, platforms=["flatfox", "comparis", "homegate", "immoscout24"],
+        name="Flat", enabled=True, platforms=["flatfox", "comparis", "homegate", "immoscout24"],
         property_criteria={"offer_type": "rent", "categories": ["apartment"], "areas": [ZURICH],
-                           "features": ["balcony"], "alert_guarantees": ["balcony", "not_ground_floor"]},
+                           "alert_guarantees": ["balcony", "not_ground_floor"]},
+        config={**flat["config"], "markers": [balcony] + flat["config"]["markers"]},
         created_at=utc_now(), updated_at=utc_now())
     session.add(item)
     session.commit()
@@ -133,23 +147,44 @@ def hunt(db, monkeypatch):
 
 
 def stored(**where):
+    """Shared listings by source (and source id), with their entity."""
     session = get_session()
     try:
-        return session.query(Listing).filter_by(**where).all()
+        return session.query(Listing).filter_by(**where).order_by(Listing.id).all()
+    finally:
+        session.close()
+
+
+def duplicate_of(listing):
+    return listing.entity_id if listing.entity_id not in (None, listing.id) else None
+
+
+def store(hunt_id, sighting):
+    """A scraped (not emailed) sighting, through intake like the scheduler's."""
+    from dealcourier import intake
+    from dealcourier.connectors import Query
+
+    session = get_session()
+    try:
+        return intake.ingest(session, intake.Batch([sighting], Query("text"), hunt_id,
+                                                   source=sighting.source))[hunt_id]
     finally:
         session.close()
 
 
 def test_ingest_assigns_by_area_and_applies_guarantees(hunt):
     hunt_id, queued = hunt
-    result = mailalerts.ingest(load("homegate_2.eml"))
+    result = ingest(load("homegate_2.eml"))
     # Nordstrasse (Zürich) is in the hunt's area; Kloten is 10 km out.
+    matched = result.pop("matched")
     assert result == {"new": 1, "price_updates": 0, "skipped": 1}
-    [listing] = stored(platform="homegate")
-    assert listing.search_item_id == hunt_id and listing.platform_id == "4003537491"
-    assert listing.property_details["guaranteed"] == ["balcony", "not_ground_floor"]
-    assert listing.property_details["smg_id"] == "4003537491"
-    assert queued == [listing.id]
+    [listing] = stored(source="homegate")
+    assert listing.source_id == "4003537491"
+    assert matched == {hunt_id: [listing.id]}   # what the run's details list
+    item = load_item(hunt_id, listing.id)
+    assert item.guaranteed == ["balcony", "not_ground_floor"]
+    assert item.smg_id == "4003537491"
+    assert queued == [(hunt_id, listing.id)]
 
 
 def test_sources_must_be_enabled_on_the_hunt(hunt):
@@ -157,127 +192,88 @@ def test_sources_must_be_enabled_on_the_hunt(hunt):
     session.query(SearchItem).update({"platforms": ["flatfox"]})
     session.commit()
     session.close()
-    assert mailalerts.ingest(load("homegate_2.eml"))["new"] == 0
+    assert ingest(load("homegate_2.eml"))["new"] == 0
 
 
-def test_price_update_rejudges_without_realerting(hunt):
-    _, queued = hunt
+def test_a_price_update_is_history_not_a_rejudgement(hunt):
+    """D10: nothing is judged again by itself. The new price is stored, with
+    the old one in the listing's versions and a price event."""
+    from dealcourier.db.models import Event, ListingVersion
+
+    hunt_id, queued = hunt
     items = load("comparis_20.eml")
-    mailalerts.ingest(items)
+    ingest(items)
     target = next(i for i in items if i.street == "Ueberlandstrasse 327")
-    [listing] = stored(platform="comparis", platform_id=target.listing_id)
-    session = get_session()
-    row = session.get(Listing, listing.id)
-    row.evaluated, row.passed_filters, row.notified = True, True, True
-    session.commit()
-    session.close()
+    [listing] = stored(source="comparis", source_id=target.listing_id)
+    judge(hunt_id, listing.id, True)
 
     target.price = 1750
     queued.clear()
-    assert mailalerts.ingest([target])["price_updates"] == 1
-    [after] = stored(platform="comparis", platform_id=target.listing_id)
-    assert after.price == 1750 and after.evaluated is False and after.notified is True
-    assert after.property_details["price_history"][0]["price"] == 1890
-    assert queued == [after.id]
+    assert ingest([target])["price_updates"] == 1
+    after = load_item(hunt_id, listing.id)
+    assert after.price == 1750 and after.state == "passed" and queued == []
+    assert after.price_history == [{"price": 1890, "until": after.price_history[0]["until"]}]
+    session = get_session()
+    [version] = session.query(ListingVersion).filter_by(listing_id=listing.id).all()
+    assert version.changed["price"] == [1890, 1750]
+    # The alert's stand-in text quotes the rent, so it changed too.
+    events = [e.type for e in session.query(Event).filter_by(listing_id=listing.id)]
+    assert events == ["new", "price", "text"]
+    session.close()
     # The same price again is not an update.
-    assert mailalerts.ingest([target])["price_updates"] == 0
+    assert ingest([target])["price_updates"] == 0
 
 
 def test_homegate_alert_defers_to_the_full_flatfox_copy(hunt):
     """Flatfox stores Homegate's id as smg_id: an exact match, and the richer
     record wins whichever arrived first."""
     hunt_id, _ = hunt
-    session = get_session()
-    flatfox = Listing(platform="flatfox", platform_id="ff1", search_item_id=hunt_id, title="Full ad",
-                      price=1740, url="u", latitude=47.39, longitude=8.53, geo_precision="exact",
-                      property_details={"offer_type": "rent", "category": "apartment", "smg_id": "4003537491"},
-                      scraped_at=utc_now())
-    session.add(flatfox)
-    session.commit()
-    flatfox_id = flatfox.id
-    session.close()
+    [flatfox_id] = store(hunt_id, Sighting(
+        "flatfox", "ff1", "u", "Full ad", price=1740, lat=47.39, lon=8.53, geo_precision="exact",
+        attributes={"offer_type": "rent", "category": "apartment", "smg_id": "4003537491"}))
 
-    mailalerts.ingest(load("homegate_2.eml"))
-    [email_copy] = stored(platform="homegate")
-    assert email_copy.duplicate_of_id == flatfox_id
+    ingest(load("homegate_2.eml"))
+    [email_copy] = stored(source="homegate")
+    assert duplicate_of(email_copy) == flatfox_id
 
 
 def test_rich_listing_arriving_later_takes_over_from_the_email(hunt):
     hunt_id, _ = hunt
-    mailalerts.ingest(load("homegate_2.eml"))
-    from dealcourier.realestate import scrape
-    from dealcourier.scrapers.base import RawListing
-
-    session = get_session()
-    raw = RawListing(platform="flatfox", platform_id="ff2", title="Full ad", price=1740, url="u",
-                     latitude=47.39, longitude=8.53, geo_precision="exact",
-                     property_details={"offer_type": "rent", "category": "apartment", "smg_id": "4003537491"})
-    [flatfox_id] = scrape.store(session, hunt_id, [raw], set())
-    session.close()
-    [email_copy] = stored(platform="homegate")
-    assert email_copy.duplicate_of_id == flatfox_id
-    assert stored(platform="flatfox")[0].duplicate_of_id is None
+    ingest(load("homegate_2.eml"))
+    raw = Sighting("flatfox", "ff2", "u", "Full ad", price=1740, lat=47.39, lon=8.53, geo_precision="exact",
+                   attributes={"offer_type": "rent", "category": "apartment", "smg_id": "4003537491"})
+    [flatfox_id] = store(hunt_id, raw)
+    [email_copy] = stored(source="homegate")
+    assert duplicate_of(email_copy) == flatfox_id
+    assert duplicate_of(stored(source="flatfox")[0]) is None
 
 
-def test_guaranteed_must_haves_are_not_asked_again(hunt):
-    from dealcourier.realestate.criteria import Criteria
-    from dealcourier.realestate.evaluator import facts_text, filter_questions
+def test_guaranteed_must_haves_are_not_asked_again(hunt, monkeypatch):
+    """An alert email has no text to answer "balcony?" from, but the portal's
+    filters guarantee it: the marker is answered without asking the model."""
+    from dealcourier import pipeline
+    from dealcourier.ai.prompts import seed_default_prompts
+    from dealcourier.db import hunts
+    from dealcourier.pipeline import ai
 
+    seed_default_prompts()
     hunt_id, _ = hunt
-    mailalerts.ingest(load("homegate_2.eml"))
+    ingest(load("homegate_2.eml"))
     session = get_session()
-    item = session.get(SearchItem, hunt_id)
-    listing = session.query(Listing).filter_by(platform="homegate").one()
-    criteria = Criteria.from_item(item)
-    assert filter_questions(item, criteria, listing) == []
-    assert filter_questions(item, criteria, None)  # a scraped listing is still asked
-    facts = facts_text(listing)
+    item = hunts.load(session, hunt_id, stored(source="homegate")[0].id)
+    facts = ai.facts_text(item)
     assert "has a balcony" in facts and "not on the ground floor" in facts
     assert "imported from an alert email" in facts
+    calls = fake_model(monkeypatch, extract={"is_relevant": True})
+    ctx = pipeline.context(session, hunt_id)
+    item = hunts.load(session, hunt_id, item.id)   # with the columns the context added
+    ai.Extract().run(item, ctx)
+    assert item.balcony is True and "- balcony (" not in calls[0][1]
+    assert item.filter_results["balcony"]["reason"] == "guaranteed by the alert's filters"
     session.close()
 
 
 # ─── Mailbox ───────────────────────────────────────────────────────────────
-
-class FakeIMAP:
-    """Enough of imaplib.IMAP4_SSL for the poller, recording what it was asked."""
-
-    messages: dict[int, tuple[str, bytes]] = {}
-    calls: list = []
-
-    def __init__(self, host, timeout=None):
-        pass
-
-    def login(self, user, password):
-        FakeIMAP.calls.append(("login", user))
-
-    def select(self, box, readonly=False):
-        FakeIMAP.calls.append(("select", box, readonly))
-        return "OK", [b"1"]
-
-    def response(self, name):
-        return name, [b"42"]
-
-    def uid(self, command, *args):
-        FakeIMAP.calls.append(("uid", command) + args)
-        if command == "search":
-            who = args[-1]
-            low = None
-            if "UID" in args:
-                low = int(args[args.index("UID") + 1].split(":")[0])
-            hits = [u for u, (sender, _) in self.messages.items() if who in sender]
-            if low is not None:
-                # Real IMAP: "n:*" returns the newest message even below n.
-                hits = [u for u in hits if u >= low] or hits[-1:]
-            return "OK", [" ".join(map(str, sorted(hits))).encode()]
-        if command == "fetch":
-            assert args[1] == "(BODY.PEEK[])", "must not mark messages read"
-            return "OK", [(b"x", self.messages[int(args[0])][1])]
-        raise AssertionError(command)
-
-    def logout(self):
-        pass
-
 
 def test_poller_is_read_only_and_never_repeats(hunt, monkeypatch):
     from dealcourier.config import get_config
@@ -285,7 +281,7 @@ def test_poller_is_read_only_and_never_repeats(hunt, monkeypatch):
     cfg = get_config()
     monkeypatch.setattr(cfg, "mail_alert_user", "alerts@example.com")
     monkeypatch.setattr(cfg, "mail_alert_password", "secret")
-    monkeypatch.setattr(mailalerts.imaplib, "IMAP4_SSL", FakeIMAP)
+    monkeypatch.setattr(mailbox.imaplib, "IMAP4_SSL", FakeIMAP)
     FakeIMAP.calls = []
     FakeIMAP.messages = {
         7: ("homegate.ch", (MAIL / "homegate_2.eml").read_bytes()),
@@ -309,7 +305,7 @@ def test_api_never_returns_the_password(db, monkeypatch):
 
     app = FastAPI()
     app.include_router(settings_router.router, prefix="/api")
-    client = TestClient(app)
+    client = TestClient(as_admin(app))
     res = client.put("/api/mail-alerts", json={"user": "alerts@example.com",
                                                "password": "abcd efgh ijkl mnop"}).json()
     assert res["configured"] is True and res["user"] == "alerts@example.com"
@@ -326,22 +322,35 @@ def test_one_flat_from_homegate_immoscout24_and_flatfox_is_judged_once(hunt, mon
     hg = load("homegate_2.eml")[0]
     hg.listing_id = is24[0].listing_id  # the same flat reported by both portals
     hg.street, hg.postcode, hg.place = is24[0].street, is24[0].postcode, is24[0].place
-    mailalerts.ingest(is24)
-    mailalerts.ingest([hg])
-    [first] = stored(platform="immoscout24")
-    [second] = stored(platform="homegate")
-    assert first.duplicate_of_id is None and second.duplicate_of_id == first.id
+    ingest(is24)
+    ingest([hg])
+    [first] = stored(source="immoscout24")
+    [second] = stored(source="homegate")
+    assert duplicate_of(first) is None and duplicate_of(second) == first.id
 
     # The full Flatfox copy arrives last and still wins.
-    from dealcourier.realestate import scrape
-    from dealcourier.scrapers.base import RawListing
+    raw = Sighting("flatfox", "ff9", "u", "Full ad", price=1800, lat=47.39, lon=8.53, geo_precision="exact",
+                   attributes={"offer_type": "rent", "category": "apartment", "smg_id": first.source_id})
+    [flatfox_id] = store(hunt_id, raw)
+    assert duplicate_of(stored(source="immoscout24")[0]) == flatfox_id
+    assert duplicate_of(stored(source="homegate")[0]) == flatfox_id
+    assert duplicate_of(stored(source="flatfox")[0]) is None
 
+
+def test_immostreet_links_and_supersedes_alert_emails(hunt):
+    hunt_id, _ = hunt
     session = get_session()
-    raw = RawListing(platform="flatfox", platform_id="ff9", title="Full ad", price=1800, url="u",
-                     latitude=47.39, longitude=8.53, geo_precision="exact",
-                     property_details={"offer_type": "rent", "category": "apartment",
-                                       "smg_id": first.platform_id})
-    [flatfox_id] = scrape.store(session, hunt_id, [raw], set())
+    session.query(SearchItem).update({"platforms": ["immostreet", "homegate", "immoscout24"]})
+    session.commit()
     session.close()
-    assert stored(platform="immoscout24")[0].duplicate_of_id == flatfox_id
-    assert stored(platform="flatfox")[0].duplicate_of_id is None
+
+    ingest(load("homegate_2.eml"))
+    hg_id = stored(source="homegate")[0].source_id
+    is_sighting = Sighting(
+        "immostreet", hg_id, f"https://www.homegate.ch/mieten/{hg_id}", "Full ImmoStreet ad",
+        text="Helle Wohnung mit Balkon", price=1740, lat=47.39, lon=8.53, geo_precision="exact",
+        attributes={"offer_type": "rent", "category": "apartment", "smg_id": hg_id},
+    )
+    [immo_id] = store(hunt_id, is_sighting)
+    assert duplicate_of(stored(source="homegate")[0]) == immo_id
+    assert duplicate_of(stored(source="immostreet")[0]) is None
